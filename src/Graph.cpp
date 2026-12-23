@@ -1,152 +1,153 @@
 #include "Graph.h"
 #include "Station.h"
 #include "Track.h"
-#include <limits>
 #include <algorithm>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <utility>
 
-using namespace std;
+Graph::Graph() = default;
+Graph::~Graph() = default; // unique_ptr tự động giải phóng toàn bộ Station và Track
 
-Graph::Graph() {}
-
-Graph::~Graph() {
-    for (auto& pair : stations) {
-        delete pair.second;
-    }
-    for (auto* track : tracks) {
-        delete track;
-    }
-}
-
-void Graph::addStation(const string& id, const string& name) {
+void Graph::addStation(const std::string& id, const std::string& name) {
     if (stations.find(id) == stations.end()) {
-        stations[id] = new Station(id, name);
+        stations[id] = std::make_unique<Station>(id, name);
     }
 }
 
-void Graph::addTrack(const string& srcId, const string& destId, double distance, double speedLimit) {
-    if (stations.find(srcId) != stations.end() && stations.find(destId) != stations.end()) {
-        Station* src = stations[srcId];
-        Station* dest = stations[destId];
-        
-        // Tuyến ray có hướng từ src -> dest
-        Track* track1 = new Track(src, dest, distance, speedLimit);
-        src->addTrack(track1);
-        tracks.push_back(track1);
-        
-        // Tuyến ray ngược chiều từ dest -> src (Đường đôi Bi-track)
-        Track* track2 = new Track(dest, src, distance, speedLimit);
-        dest->addTrack(track2);
-        tracks.push_back(track2);
+void Graph::addTrack(const std::string& srcId, const std::string& destId, double distance, double speedLimit) {
+    auto itSrc = stations.find(srcId);
+    auto itDest = stations.find(destId);
+    if (itSrc == stations.end() || itDest == stations.end()) return;
+
+    Station* src = itSrc->second.get();
+    Station* dest = itDest->second.get();
+
+    // Tạo cung ray chiều đi: src -> dest
+    auto forwardTrack = std::make_unique<Track>(src, dest, distance, speedLimit);
+    src->addTrack(forwardTrack.get());
+    tracks.push_back(std::move(forwardTrack));
+
+    // Tạo cung ray chiều về: dest -> src (mô hình đường ray đôi 2 chiều)
+    auto reverseTrack = std::make_unique<Track>(dest, src, distance, speedLimit);
+    dest->addTrack(reverseTrack.get());
+    tracks.push_back(std::move(reverseTrack));
+}
+
+void Graph::setTrackOccupancy(const std::string& srcId, const std::string& destId, bool status) {
+    if (Track* track = getTrack(srcId, destId)) {
+        track->setOccupied(status);
     }
 }
 
-void Graph::setTrackOccupancy(const string& srcId, const string& destId, bool status) {
-    if (stations.find(srcId) != stations.end()) {
-        Station* src = stations[srcId];
-        for (Track* track : src->adjTracks) {
-            if (track->destination->id == destId) {
-                track->setOccupied(status);
-                break;
-            }
+Station* Graph::getStation(const std::string& id) const {
+    auto it = stations.find(id);
+    return (it != stations.end()) ? it->second.get() : nullptr;
+}
+
+Track* Graph::getTrack(const std::string& srcId, const std::string& destId) const {
+    auto it = stations.find(srcId);
+    if (it == stations.end()) return nullptr;
+    for (Track* track : it->second->adjTracks) {
+        if (track->destination && track->destination->id == destId) {
+            return track;
         }
     }
-}
-
-Station* Graph::getStation(const string& id) {
-    auto it = stations.find(id);
-    if (it != stations.end()) return it->second;
     return nullptr;
 }
 
-const vector<Track*>& Graph::getTracks() const {
+const std::vector<std::unique_ptr<Track>>& Graph::getTracks() const {
     return tracks;
 }
 
-vector<Station*> Graph::priorityDijkstra(const string& startId, const string& endId, TrainType trainType) {
-    if (stations.find(startId) == stations.end() || stations.find(endId) == stations.end()) {
-        return {};
+std::vector<Station*> Graph::priorityDijkstra(const std::string& startId, const std::string& endId, TrainType trainType) {
+    // ── BƯỚC 1: Kiểm tra hợp lệ của ga xuất phát và ga đích ──────────────────
+    Station* startStation = getStation(startId);
+    Station* targetStation = getStation(endId);
+    if (!startStation || !targetStation) return {};
+
+    // Nếu ga đầu hoặc ga cuối đang gặp sự cố/tắc nghẽn thì không thể lập tuyến
+    if (startStation->isBlocked || targetStation->isBlocked) return {};
+
+    // ── BƯỚC 2: Khởi tạo mảng chi phí nhỏ nhất (minWeight) và truy vết (prev) ─
+    std::unordered_map<Station*, double> minWeight;
+    std::unordered_map<Station*, Station*> previous;
+    minWeight.reserve(stations.size());
+    previous.reserve(stations.size());
+
+    const double INF = std::numeric_limits<double>::infinity();
+    for (const auto& [id, stPtr] : stations) {
+        minWeight[stPtr.get()] = INF;
+        previous[stPtr.get()] = nullptr;
     }
-
-    Station* startStation = stations[startId];
-    Station* targetStation = stations[endId];
-
-    // Nếu ga đầu hoặc ga cuối đang bị tắc nghẽn/sự cố thì không thể lập tuyến
-    if (startStation->isBlocked || targetStation->isBlocked) {
-        return {};
-    }
-
-    unordered_map<Station*, double> minWeight;
-    unordered_map<Station*, Station*> previous;
-    for (auto& pair : stations) {
-        minWeight[pair.second] = numeric_limits<double>::infinity();
-        previous[pair.second] = nullptr;
-    }
-
     minWeight[startStation] = 0.0;
 
-    auto cmp = [&minWeight](Station* left, Station* right) {
-        return minWeight[left] > minWeight[right];
-    };
-    priority_queue<Station*, vector<Station*>, decltype(cmp)> pq(cmp);
-    pq.push(startStation);
+    // Min-Heap lưu cặp (chi_phi_tich_luy, con_tro_ga) theo GIÁ TRỊ để đảm bảo
+    // tính bất biến của Heap khi chi phí đỉnh được cập nhật giảm (relaxation).
+    using HeapNode = std::pair<double, Station*>;
+    std::priority_queue<HeapNode, std::vector<HeapNode>, std::greater<HeapNode>> pq;
+    pq.push({0.0, startStation});
 
-    // Xác định trần tốc độ theo phân cấp loại tàu
+    // Xác định trần tốc độ thiết kế theo loại tàu
     double trainMaxSpeed = 80.0;
     if (trainType == TrainType::LRT) trainMaxSpeed = 60.0;
     else if (trainType == TrainType::LRT_TOURIST) trainMaxSpeed = 40.0;
 
+    // ── BƯỚC 3: Vòng lặp chính của Dijkstra (Lazy Deletion cho phần tử cũ) ───
     while (!pq.empty()) {
-        Station* current = pq.top();
+        auto [curWeight, current] = pq.top();
         pq.pop();
 
-        if (current->id == endId) break;
+        // Bỏ qua bản ghi cũ trong Heap đã có đường đi tốt hơn trước đó
+        if (curWeight > minWeight[current]) continue;
+
+        // Đã tìm được đường đi chi phí tối ưu nhất tới ga đích -> dừng sớm
+        if (current == targetStation) break;
 
         for (Track* track : current->adjTracks) {
             Station* neighbor = track->destination;
 
-            // Đoạn ray đang bị tắc nghẽn hoặc ga kề bị sự cố -> Bỏ qua
-            if (track->isOccupied || neighbor->isBlocked) continue;
+            // Tránh tuyệt đối đoạn ray đang bị khóa hoặc nhà ga đang tắc nghẽn
+            if (!neighbor || track->isOccupied || neighbor->isBlocked) continue;
 
-            // 1. Thời gian lưu thông thực tế: t = s / min(V_tau, V_track)
-            double effectiveSpeed = min(trainMaxSpeed, track->speedLimit);
-            double baseWeight = track->distance / effectiveSpeed;
+            // (a) Thời gian di chuyển thực tế trên chặng: t = s / min(V_tau, V_ray)
+            double effectiveSpeed = std::min(trainMaxSpeed, track->speedLimit);
+            if (effectiveSpeed <= 0.0) continue;
+            double edgeCost = track->distance / effectiveSpeed;
 
-            // 2. Trọng số điều phối theo phân cấp ưu tiên (Priority Tuning):
+            // (b) Hiệu chỉnh trọng số ưu tiên làn (Priority Tuning):
+            //     - MRT ưu tiên trục cao tốc (>=75 km/h), tránh tuyến du lịch hẹp (<=45 km/h)
+            //     - LRT Du lịch ưu tiên tuyến ven biển/du lịch, nhường trục cao tốc cho MRT
             if (trainType == TrainType::MRT) {
-                if (track->speedLimit <= 45.0) {
-                    baseWeight *= 2.5; // Phạt nặng khi đi vào tuyến du lịch
-                } else if (track->speedLimit >= 75.0) {
-                    baseWeight *= 0.85; // Khuyến khích đường ray cao tốc
-                }
+                if (track->speedLimit <= 45.0)      edgeCost *= 2.5;
+                else if (track->speedLimit >= 75.0) edgeCost *= 0.85;
             } else if (trainType == TrainType::LRT_TOURIST) {
-                if (track->speedLimit <= 45.0) {
-                    baseWeight *= 0.8; // Khuyến khích tuyến du lịch
-                } else if (track->speedLimit >= 75.0) {
-                    baseWeight *= 1.5; // Nhường đường cho tàu nhanh
-                }
+                if (track->speedLimit <= 45.0)      edgeCost *= 0.8;
+                else if (track->speedLimit >= 75.0) edgeCost *= 1.5;
             }
 
-            if (minWeight[current] + baseWeight < minWeight[neighbor]) {
-                minWeight[neighbor] = minWeight[current] + baseWeight;
+            // (c) Relaxation: cập nhật nếu tìm được đường ngắn hơn tới neighbor
+            double nextWeight = curWeight + edgeCost;
+            if (nextWeight < minWeight[neighbor]) {
+                minWeight[neighbor] = nextWeight;
                 previous[neighbor] = current;
-                pq.push(neighbor);
+                pq.push({nextWeight, neighbor});
             }
         }
     }
 
-    vector<Station*> path;
-    Station* current = stations[endId];
-    if (previous[current] != nullptr || current == startStation) {
-        while (current != nullptr) {
-            path.push_back(current);
-            current = previous[current];
+    // ── BƯỚC 4: Truy vết ngược từ ga đích về ga xuất phát ────────────────────
+    std::vector<Station*> path;
+    if (previous[targetStation] != nullptr || targetStation == startStation) {
+        for (Station* cur = targetStation; cur != nullptr; cur = previous[cur]) {
+            path.push_back(cur);
         }
-        reverse(path.begin(), path.end());
+        std::reverse(path.begin(), path.end());
     }
-
     return path;
 }
 
-vector<Station*> Graph::dynamicDijkstra(const string& startId, const string& endId) {
+std::vector<Station*> Graph::dynamicDijkstra(const std::string& startId, const std::string& endId) {
     return priorityDijkstra(startId, endId, TrainType::MRT);
 }

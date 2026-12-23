@@ -1,13 +1,9 @@
 #ifndef TRACK_VIEW_H
 #define TRACK_VIEW_H
 
-#include <string>
-#include <vector>
 #include "raylib.h"
 #include "Track.h"
 #include "StationView.h"
-
-using namespace std;
 
 class TrackView {
 public:

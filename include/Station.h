@@ -4,18 +4,21 @@
 #include <string>
 #include <vector>
 
-using namespace std;
+class Track; // Forward declaration tránh phụ thuộc vòng với Track.h
 
-class Track; // Forward declaration
-
+// ============================================================================
+// LỚP STATION: Biểu diễn một đỉnh (nhà ga) trong đồ thị mạng lưới đường sắt
+// ============================================================================
 class Station {
 public:
-    string id;
-    string name;
-    bool isBlocked;
-    vector<Track*> adjTracks;
+    std::string id;               // Mã định danh kỹ thuật duy nhất (VD: "MRT1_1")
+    std::string name;             // Tên hiển thị đầy đủ của nhà ga
+    bool isBlocked;               // Trạng thái sự cố/tắc nghẽn (true = cấm tàu đi qua)
+    std::vector<Track*> adjTracks;// Danh sách cạnh kề đi ra từ ga này (Adjacency List)
 
-    Station(string id, string name);
+    Station(std::string id, std::string name);
+
+    // Gắn thêm một đoạn ray có hướng xuất phát từ nhà ga hiện tại
     void addTrack(Track* track);
 };
 

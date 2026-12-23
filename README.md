@@ -12,15 +12,15 @@ Dự án mô phỏng mạng lưới và điều phối giao thông đường s�
 - **02 Tuyến MRT Cao Tốc (Đỏ):** Vận tốc tối đa $80\text{ km/h}$, cấp ưu tiên 1 (Cao nhất).
 - **11 Tuyến LRT Đô Thị (Vàng Cam):** Vận tốc tối đa $60\text{ km/h}$, cấp ưu tiên 2.
 - **03 Tuyến LRT Du Lịch (Xanh Lá):** Vận tốc tối đa $40\text{ km/h}$, cấp ưu tiên 3.
-- **34 Nhà ga kỹ thuật** và **hơn 50 cung ray liên kết** hai chiều phủ khắp địa bàn thành phố trên nền bản đồ số hóa tỷ lệ chuẩn ($1038 \times 1249$ pixel).
+- **32 Nhà ga kỹ thuật** và **39 cung ray liên kết** hai chiều (78 cung có hướng) phủ khắp địa bàn thành phố trên nền bản đồ số hóa tỷ lệ chuẩn ($1038 \times 1249$ pixel).
 
 ---
 
 ## 2. Các Tính năng Nổi bật
 
 1. **Giao diện Điều phối Hai Bảng (Dual-Panel Interface):**
-   - **Bảng bên trái (Thiết lập & Lập lịch):** Chọn loại tàu (MRT, LRT, DL) với màu nhận diện và số hiệu tàu, chọn ga xuất phát & ga đích đến từ danh sách cuộn 34 nhà ga, lưu chuyến tàu vào hàng đợi, khởi hành hạm đội đồng loạt.
-   - **Bảng bên phải (Giám sát & Quản lý sự cố):** Danh sách 34 nhà ga kèm nút toggle `[BÌNH THƯỜNG]` / `[TẮC NGHẼN]`, danh sách các đoàn tàu đã lưu trong hàng đợi, bảng thông báo tàu hoàn thành cập bến theo thời gian thực.
+   - **Bảng bên trái (Thiết lập & Lập lịch):** Chọn loại tàu (MRT, LRT, DL) với màu nhận diện và số hiệu tàu, tìm kiếm nhanh & chọn ga xuất phát / ga đích đến từ danh sách 32 nhà ga, lưu chuyến tàu vào hàng đợi, khởi hành hạm đội đồng loạt.
+   - **Bảng bên phải (Giám sát & Quản lý sự cố):** Tìm kiếm nhanh & bật/tắt sự cố `[BÌNH THƯỜNG]` / `[TẮC NGHẼN]` trên 32 nhà ga, danh sách các đoàn tàu đã lưu trong hàng đợi, bảng thông báo tàu hoàn thành cập bến theo thời gian thực.
 2. **Hệ thống Đường ray Đôi 2 chiều (Bi-directional Double Track):**
    - Mô hình 2 làn ray song song độc lập, tính toán vector pháp tuyến đơn vị $\hat{n} = (-dy/L, dx/L)$ với độ lệch $w = 4.2\text{ px}$.
    - Tà-vẹt (sleepers) vuông góc định kỳ mỗi $16\text{ px}$ và mũi tên chỉ hướng riêng biệt trên từng làn ray.
@@ -45,7 +45,7 @@ Dự án mô phỏng mạng lưới và điều phối giao thông đường s�
 PBL2/
 ├── include/                     # Header files (Khai báo lớp và nguyên mẫu hàm)
 │   ├── Graph.h                  # Đồ thị mạng lưới & Dijkstra phân cấp ưu tiên
-│   ├── MapDatabase.h            # Cơ sở dữ liệu 34 ga và 50+ đoạn ray TP. Đà Nẵng
+│   ├── MapDatabase.h            # Cơ sở dữ liệu 32 ga và 39 đoạn ray 2 chiều TP. Đà Nẵng
 │   ├── RenderUtils.h            # Font Segoe UI mipmapped & Responsive Scaling
 │   ├── SegmentTree.h            # Cây phân đoạn truy vấn cự ly O(log N)
 │   ├── SimulationApp.h          # Bộ điều phối trung tâm & State Machine

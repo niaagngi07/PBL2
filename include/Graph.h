@@ -1,41 +1,52 @@
 #ifndef GRAPH_H
 #define GRAPH_H
 
-#include <vector>
-#include <unordered_map>
+#include <memory>
 #include <string>
-#include <queue>
+#include <unordered_map>
+#include <vector>
 #include "Train.h"
-
-using namespace std;
 
 class Station;
 class Track;
 
+// ============================================================================
+// LỚP GRAPH: Biểu diễn mạng lưới đường sắt có hướng, có trọng số (Danh sách kề)
+// và hiện thực thuật toán Dijkstra phân cấp ưu tiên theo loại tàu.
+// ============================================================================
 class Graph {
 private:
-    unordered_map<string, Station*> stations;
-    vector<Track*> tracks;
+    // Sử dụng unique_ptr quản lý bộ nhớ tự động (tránh rò rỉ / double-free)
+    std::unordered_map<std::string, std::unique_ptr<Station>> stations;
+    std::vector<std::unique_ptr<Track>> tracks;
 
 public:
     Graph();
     ~Graph();
 
-    void addStation(const string& id, const string& name);
-    void addTrack(const string& srcId, const string& destId, double distance, double speedLimit);
-    
-    // Thuật toán Dijkstra tiêu chuẩn
-    vector<Station*> dynamicDijkstra(const string& startId, const string& endId);
+    // Không cho phép copy trực tiếp để đảm bảo tính duy nhất quyền sở hữu đồ thị
+    Graph(const Graph&) = delete;
+    Graph& operator=(const Graph&) = delete;
 
-    // Thuật toán Dijkstra phân cấp ưu tiên theo loại tàu (MRT > LRT > LRT DL)
-    vector<Station*> priorityDijkstra(const string& startId, const string& endId, TrainType trainType);
+    // Thêm đỉnh nhà ga vào đồ thị theo mã id duy nhất
+    void addStation(const std::string& id, const std::string& name);
 
-    // Quản lý trạng thái tắc nghẽn của đoạn đường
-    void setTrackOccupancy(const string& srcId, const string& destId, bool status);
+    // Thêm cặp cung ray đôi 2 chiều (src -> dest và dest -> src)
+    void addTrack(const std::string& srcId, const std::string& destId, double distance, double speedLimit);
 
-    // Getters cho lớp đồ họa
-    Station*              getStation(const string& id);
-    const vector<Track*>& getTracks() const;
+    // Định tuyến mặc định (dùng cấu hình ưu tiên tàu MRT)
+    std::vector<Station*> dynamicDijkstra(const std::string& startId, const std::string& endId);
+
+    // Định tuyến tối ưu theo loại tàu bằng Dijkstra Min-Heap O((V + E) log V)
+    std::vector<Station*> priorityDijkstra(const std::string& startId, const std::string& endId, TrainType trainType);
+
+    // Cập nhật trạng thái khóa cục bộ của 1 cung ray có hướng
+    void setTrackOccupancy(const std::string& srcId, const std::string& destId, bool status);
+
+    // Các hàm tra cứu phục vụ tầng mô phỏng và hiển thị
+    Station* getStation(const std::string& id) const;
+    Track*   getTrack(const std::string& srcId, const std::string& destId) const;
+    const std::vector<std::unique_ptr<Track>>& getTracks() const;
 };
 
 #endif // GRAPH_H

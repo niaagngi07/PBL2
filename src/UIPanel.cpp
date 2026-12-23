@@ -3,8 +3,450 @@
 #include "RenderUtils.h"
 #include "MapDatabase.h"
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
 
 using namespace std;
+
+namespace {
+
+string toLowerAscii(const string& s) {
+    string res = s;
+    for (char& c : res) {
+        c = (char)tolower((unsigned char)c);
+    }
+    return res;
+}
+
+vector<int> filterStationIndices(const vector<StationData>& stations, const string& query) {
+    vector<int> result;
+    string qLower = toLowerAscii(query);
+
+    vector<string> tokens;
+    istringstream iss(qLower);
+    string tok;
+    while (iss >> tok) {
+        tokens.push_back(tok);
+    }
+
+    result.reserve(stations.size());
+    if (tokens.empty()) {
+        for (int i = 0; i < (int)stations.size(); ++i) {
+            result.push_back(i);
+        }
+        return result;
+    }
+
+    for (int i = 0; i < (int)stations.size(); ++i) {
+        string haystack = toLowerAscii(stations[i].id + " " + stations[i].name);
+        bool matchedAll = true;
+        for (const string& t : tokens) {
+            if (haystack.find(t) == string::npos) {
+                matchedAll = false;
+                break;
+            }
+        }
+        if (matchedAll) {
+            result.push_back(i);
+        }
+    }
+    return result;
+}
+
+Rectangle getSearchClearBtnRec(Rectangle box) {
+    float btnSize = box.height - ScaleF(8.0f);
+    return {
+        box.x + box.width - btnSize - ScaleF(5.0f),
+        box.y + (box.height - btnSize) * 0.5f,
+        btnSize,
+        btnSize
+    };
+}
+
+// Cắt gọn chuỗi bằng "..." theo chiều rộng tối đa (không dùng ScissorMode để tránh lỗi High-DPI)
+string fitTextEllipsis(const string& text, int fontSize, float maxWidth, bool bold) {
+    if (maxWidth <= 4.0f || text.empty()) return "";
+    auto measure = [fontSize, bold](const string& s) -> float {
+        return bold ? MeasureTextBold(s.c_str(), fontSize).x : MeasureTextF(s.c_str(), fontSize).x;
+    };
+    if (measure(text) <= maxWidth) return text;
+
+    const string dots = "...";
+    float dotsW = measure(dots);
+    if (dotsW >= maxWidth) return "";
+
+    size_t lo = 0, hi = text.size();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo + 1) / 2;
+        if (measure(text.substr(0, mid)) + dotsW <= maxWidth) lo = mid;
+        else hi = mid - 1;
+    }
+    return text.substr(0, lo) + dots;
+}
+
+// Giữ phần đuôi chuỗi cho ô nhập tìm kiếm khi người dùng gõ dài hơn chiều rộng ô
+string fitTextTail(const string& text, int fontSize, float maxWidth, bool bold) {
+    if (maxWidth <= 4.0f || text.empty()) return "";
+    auto measure = [fontSize, bold](const string& s) -> float {
+        return bold ? MeasureTextBold(s.c_str(), fontSize).x : MeasureTextF(s.c_str(), fontSize).x;
+    };
+    if (measure(text) <= maxWidth) return text;
+
+    size_t start = 0;
+    while (start < text.size() && measure(text.substr(start)) > maxWidth) {
+        start++;
+    }
+    return text.substr(start);
+}
+
+void drawSearchBox(Rectangle box, const string& query, const char* placeholder,
+                   bool isFocused, int matchCount, int totalCount, Vector2 mouse) {
+    bool hov = CheckCollisionPointRec(mouse, box);
+
+    Color bg = isFocused ? Color{16, 28, 52, 250}
+                         : (hov ? Color{14, 23, 42, 240} : Color{9, 14, 26, 235});
+    Color border = isFocused ? UI_TEXT_ACCENT
+                             : (hov ? Color{75, 130, 195, 220} : UI_PANEL_BORDER);
+
+    DrawRectangleRec(box, bg);
+    DrawRectangleLinesEx(box, isFocused ? 1.5f : 1.0f, border);
+
+    // Biểu tượng kính lúp bên trái
+    float iconCx = box.x + ScaleF(13.0f);
+    float iconCy = box.y + box.height * 0.5f - ScaleF(1.0f);
+    float iconR  = ScaleF(4.5f);
+    Color iconCol = isFocused ? UI_TEXT_ACCENT : UI_TEXT_SECONDARY;
+    DrawCircleLines((int)iconCx, (int)iconCy, iconR, iconCol);
+    DrawLineEx(
+        {iconCx + iconR * 0.72f, iconCy + iconR * 0.72f},
+        {iconCx + iconR + ScaleF(3.5f), iconCy + iconR + ScaleF(3.5f)},
+        ScaleF(1.6f), iconCol
+    );
+
+    int fontSize = ScaleI(12.0f);
+    float rightReserved = ScaleF(8.0f);
+
+    // Nút xóa nhanh [x] khi đã nhập từ khóa
+    if (!query.empty()) {
+        Rectangle clearRec = getSearchClearBtnRec(box);
+        bool hovClear = CheckCollisionPointRec(mouse, clearRec);
+        DrawRectangleRec(clearRec, hovClear ? Color{165, 45, 45, 245} : Color{75, 30, 38, 220});
+        DrawRectangleLinesEx(clearRec, 1.0f, hovClear ? Color{255, 130, 130, 255} : Color{180, 75, 85, 210});
+        Vector2 xSz = MeasureTextBold("x", ScaleI(11.0f));
+        DrawTextBold("x",
+                     (int)(clearRec.x + (clearRec.width - xSz.x) * 0.5f),
+                     (int)(clearRec.y + (clearRec.height - xSz.y) * 0.5f - ScaleF(1.0f)),
+                     ScaleI(11.0f), Color{255, 220, 220, 255});
+        rightReserved += clearRec.width + ScaleF(6.0f);
+    }
+
+    // Nhãn hiển thị số ga khớp (ví dụ: 3/32 hoặc 32 ga)
+    string badge = query.empty()
+        ? (to_string(totalCount) + " ga")
+        : (to_string(matchCount) + "/" + to_string(totalCount));
+    int badgeFont = ScaleI(11.0f);
+    Vector2 badgeSz = MeasureTextF(badge.c_str(), badgeFont);
+    Color badgeCol = (!query.empty() && matchCount == 0) ? Color{255, 110, 110, 255}
+                                                         : (isFocused ? UI_TEXT_ACCENT : UI_TEXT_SECONDARY);
+    float badgeX = box.x + box.width - rightReserved - badgeSz.x;
+    float badgeY = box.y + (box.height - badgeSz.y) * 0.5f;
+    DrawTextF(badge.c_str(), (int)badgeX, (int)badgeY, badgeFont, badgeCol);
+    rightReserved += badgeSz.x + ScaleF(8.0f);
+
+    // Vùng văn bản tự cắt gọn theo chiều rộng (an toàn tuyệt đối với High-DPI)
+    float textLeft = box.x + ScaleF(26.0f);
+    float textW = max(10.0f, box.width - ScaleF(26.0f) - rightReserved);
+    float textY = box.y + (box.height - (float)fontSize) * 0.5f;
+
+    if (query.empty()) {
+        string phText = fitTextEllipsis(placeholder, fontSize, textW, false);
+        Color phCol = isFocused ? Color{110, 135, 170, 190} : UI_TEXT_SECONDARY;
+        DrawTextF(phText.c_str(), (int)textLeft, (int)textY, fontSize, phCol);
+        if (isFocused && fmod(GetTime(), 1.0) < 0.55) {
+            DrawLineEx(
+                {textLeft, box.y + ScaleF(5.0f)},
+                {textLeft, box.y + box.height - ScaleF(5.0f)},
+                ScaleF(1.6f), UI_TEXT_ACCENT
+            );
+        }
+    } else {
+        float caretSpace = ScaleF(5.0f);
+        string visibleQ = fitTextTail(query, fontSize, max(10.0f, textW - caretSpace), true);
+        DrawTextBold(visibleQ.c_str(), (int)textLeft, (int)textY, fontSize, UI_TEXT_PRIMARY);
+        if (isFocused && fmod(GetTime(), 1.0) < 0.55) {
+            float caretX = textLeft + MeasureTextBold(visibleQ.c_str(), fontSize).x + ScaleF(2.0f);
+            DrawLineEx(
+                {caretX, box.y + ScaleF(5.0f)},
+                {caretX, box.y + box.height - ScaleF(5.0f)},
+                ScaleF(1.6f), UI_TEXT_ACCENT
+            );
+        }
+    }
+}
+
+struct LeftPanelLayout {
+    Rectangle panelRec;
+    int px, py, pw, ph;
+    int tx, tw;
+
+    int sec1TitleY;
+    Rectangle typeBtnRecs[3];
+    int pillSubtitleY;
+    int maxNum;
+    vector<Rectangle> pillRecs;
+    int sep1Y;
+
+    int origTitleY;
+    Rectangle origBannerRec;
+    Rectangle origSearchRec;
+    Rectangle origListRec;
+    Rectangle origBtnUp;
+    Rectangle origBtnDown;
+    int sep2Y;
+
+    int destTitleY;
+    Rectangle destBannerRec;
+    Rectangle destSearchRec;
+    Rectangle destListRec;
+    Rectangle destBtnUp;
+    Rectangle destBtnDown;
+
+    int rowH;
+    int visibleRows;
+
+    Rectangle routeBannerRec;
+    Rectangle btnSaveRec;
+    Rectangle btnLaunchRec;
+};
+
+struct RightPanelLayout {
+    Rectangle panelRec;
+    int px, py, pw, ph;
+    int tx, tw;
+
+    int blkTitleY;
+    int blkHintY;
+    Rectangle blkSearchRec;
+    Rectangle blkListRec;
+    Rectangle blkBtnUp;
+    Rectangle blkBtnDown;
+    int blkRowH;
+    int blkVisibleRows;
+    int sep1Y;
+
+    int fleetTitleY;
+    Rectangle fleetClearBtnRec;
+    Rectangle fleetListRec;
+    Rectangle fleetBtnUp;
+    Rectangle fleetBtnDown;
+    int fleetRowH;
+    int fleetVisibleRows;
+    int sep2Y;
+
+    int arrTitleY;
+    Rectangle arrClearBtnRec;
+    Rectangle arrListRec;
+    Rectangle arrBtnUp;
+    Rectangle arrBtnDown;
+    int arrRowH;
+    int arrVisibleRows;
+};
+
+LeftPanelLayout computeLeftLayout(const SimulationApp* app, TrainType activeType, int screenH) {
+    LeftPanelLayout L{};
+    L.pw = app->getPanelWidth();
+    L.px = ScaleI(14.0f);
+    L.py = ScaleI(52.0f);
+    L.ph = screenH - L.py - ScaleI(54.0f);
+    L.panelRec = {(float)L.px, (float)L.py, (float)L.pw, (float)L.ph};
+
+    L.tx = L.px + ScaleI(14.0f);
+    L.tw = L.pw - ScaleI(28.0f);
+
+    int curY = L.py + ScaleI(44.0f);
+
+    // Section 1: Loại tàu & số hiệu
+    L.sec1TitleY = curY;
+    curY += ScaleI(22.0f);
+
+    float btnGap = ScaleF(8.0f);
+    float btnW = ((float)L.tw - btnGap * 2.0f) / 3.0f;
+    float btnH = ScaleF(36.0f);
+    for (int i = 0; i < 3; ++i) {
+        L.typeBtnRecs[i] = {(float)L.tx + i * (btnW + btnGap), (float)curY, btnW, btnH};
+    }
+    curY += (int)btnH + ScaleI(8.0f);
+
+    L.pillSubtitleY = curY;
+    curY += ScaleI(16.0f);
+
+    L.maxNum = (activeType == TrainType::MRT) ? 4 : ((activeType == TrainType::LRT) ? 11 : 4);
+    int pillsPerRow = (activeType == TrainType::LRT) ? 6 : 4;
+    float pillGap = ScaleF(5.0f);
+    float pillH = ScaleF(26.0f);
+
+    L.pillRecs.reserve(L.maxNum);
+    for (int n = 1; n <= L.maxNum; ++n) {
+        int row = (n - 1) / pillsPerRow;
+        int col = (n - 1) % pillsPerRow;
+        int itemsInThisRow = (row == 0 && activeType == TrainType::LRT) ? 6 : (activeType == TrainType::LRT ? 5 : 4);
+        float pW = ((float)L.tw - pillGap * (float)(itemsInThisRow - 1)) / (float)itemsInThisRow;
+        float pX = (float)L.tx + col * (pW + pillGap);
+        float pY = (float)curY + row * (pillH + ScaleF(5.0f));
+        L.pillRecs.push_back({pX, pY, pW, pillH});
+    }
+    curY += (activeType == TrainType::LRT ? ScaleI(60.0f) : ScaleI(30.0f)) + ScaleI(8.0f);
+
+    L.sep1Y = curY;
+    curY += ScaleI(8.0f);
+
+    // Tính toán chiều cao linh hoạt cho 2 danh sách ga để vừa đẹp từ 760p đến 4K
+    int bannerH = ScaleI(28.0f);
+    int searchH = ScaleI(28.0f);
+    int routeH  = ScaleI(28.0f);
+    int saveH   = ScaleI(38.0f);
+    int launchH = ScaleI(40.0f);
+
+    int fixedBelowSep1 =
+        (ScaleI(19.0f) + bannerH + ScaleI(5.0f) + searchH + ScaleI(5.0f)) + // Tiêu đề + banner + search ga đầu
+        (ScaleI(8.0f) + ScaleI(8.0f)) +                                      // Khoảng cách + đường kẻ giữa 2 mục
+        (ScaleI(19.0f) + bannerH + ScaleI(5.0f) + searchH + ScaleI(5.0f)) + // Tiêu đề + banner + search ga cuối
+        (ScaleI(8.0f) + routeH + ScaleI(6.0f) + saveH + ScaleI(6.0f) + launchH + ScaleI(10.0f));
+
+    int remainingForLists = (L.py + L.ph) - curY - fixedBelowSep1;
+    int listH = clamp(remainingForLists / 2, ScaleI(56.0f), ScaleI(142.0f));
+
+    L.rowH = ScaleI(28.0f);
+    L.visibleRows = max(1, listH / L.rowH);
+
+    // Section 2: Ga đầu
+    L.origTitleY = curY;
+    curY += ScaleI(19.0f);
+
+    L.origBannerRec = {(float)L.tx, (float)curY, (float)L.tw, (float)bannerH};
+    curY += bannerH + ScaleI(5.0f);
+
+    L.origSearchRec = {(float)L.tx, (float)curY, (float)L.tw, (float)searchH};
+    curY += searchH + ScaleI(5.0f);
+
+    L.origListRec = {(float)L.tx, (float)curY, (float)L.tw, (float)listH};
+    L.origBtnUp   = {(float)(L.tx + L.tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
+    L.origBtnDown = {(float)(L.tx + L.tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
+    curY += listH + ScaleI(8.0f);
+
+    L.sep2Y = curY;
+    curY += ScaleI(8.0f);
+
+    // Section 3: Ga cuối
+    L.destTitleY = curY;
+    curY += ScaleI(19.0f);
+
+    L.destBannerRec = {(float)L.tx, (float)curY, (float)L.tw, (float)bannerH};
+    curY += bannerH + ScaleI(5.0f);
+
+    L.destSearchRec = {(float)L.tx, (float)curY, (float)L.tw, (float)searchH};
+    curY += searchH + ScaleI(5.0f);
+
+    L.destListRec = {(float)L.tx, (float)curY, (float)L.tw, (float)listH};
+    L.destBtnUp   = {(float)(L.tx + L.tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
+    L.destBtnDown = {(float)(L.tx + L.tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
+    curY += listH + ScaleI(8.0f);
+
+    // Thông tin lộ trình + Nút Save + Nút Launch
+    L.routeBannerRec = {(float)L.tx, (float)curY, (float)L.tw, (float)routeH};
+    curY += routeH + ScaleI(6.0f);
+
+    L.btnSaveRec = {(float)L.tx, (float)curY, (float)L.tw, (float)saveH};
+    curY += saveH + ScaleI(6.0f);
+
+    L.btnLaunchRec = {(float)L.tx, (float)curY, (float)L.tw, (float)launchH};
+
+    return L;
+}
+
+RightPanelLayout computeRightLayout(const SimulationApp* app, int screenW, int screenH) {
+    RightPanelLayout R{};
+    R.pw = app->getPanelWidth();
+    R.px = screenW - R.pw - ScaleI(14.0f);
+    R.py = ScaleI(52.0f);
+    R.ph = screenH - R.py - ScaleI(54.0f);
+    R.panelRec = {(float)R.px, (float)R.py, (float)R.pw, (float)R.ph};
+
+    R.tx = R.px + ScaleI(14.0f);
+    R.tw = R.pw - ScaleI(28.0f);
+
+    int curY = R.py + ScaleI(44.0f);
+
+    // Section 1: Ga bị tắc nghẽn / sự cố
+    R.blkTitleY = curY;
+    curY += ScaleI(19.0f);
+
+    R.blkHintY = curY;
+    curY += ScaleI(16.0f);
+
+    int searchH = ScaleI(28.0f);
+    R.blkSearchRec = {(float)R.tx, (float)curY, (float)R.tw, (float)searchH};
+    curY += searchH + ScaleI(5.0f);
+
+    int blockListH = clamp((R.ph - ScaleI(220.0f)) / 3, ScaleI(92.0f), ScaleI(152.0f));
+    R.blkRowH = ScaleI(30.0f);
+    R.blkVisibleRows = max(1, blockListH / R.blkRowH);
+    R.blkListRec  = {(float)R.tx, (float)curY, (float)R.tw, (float)blockListH};
+    R.blkBtnUp    = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
+    R.blkBtnDown  = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)(curY + blockListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
+    curY += blockListH + ScaleI(8.0f);
+
+    R.sep1Y = curY;
+    curY += ScaleI(8.0f);
+
+    // Section 2: Danh sách tàu đã lưu
+    R.fleetTitleY = curY;
+    R.fleetClearBtnRec = {(float)(R.tx + R.tw - ScaleI(62.0f)), (float)(curY - ScaleI(2.0f)), ScaleF(62.0f), ScaleF(19.0f)};
+    curY += ScaleI(20.0f);
+
+    int fleetListH = clamp((R.ph - ScaleI(220.0f)) / 3, ScaleI(92.0f), ScaleI(124.0f));
+    R.fleetRowH = ScaleI(30.0f);
+    R.fleetVisibleRows = max(1, fleetListH / R.fleetRowH);
+    R.fleetListRec = {(float)R.tx, (float)curY, (float)R.tw, (float)fleetListH};
+    R.fleetBtnUp   = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
+    R.fleetBtnDown = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)(curY + fleetListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
+    curY += fleetListH + ScaleI(8.0f);
+
+    R.sep2Y = curY;
+    curY += ScaleI(8.0f);
+
+    // Section 3: Thông báo tàu đã đến nơi
+    R.arrTitleY = curY;
+    R.arrClearBtnRec = {(float)(R.tx + R.tw - ScaleI(62.0f)), (float)(curY - ScaleI(2.0f)), ScaleF(62.0f), ScaleF(19.0f)};
+    curY += ScaleI(20.0f);
+
+    int arrListH = max(ScaleI(68.0f), R.ph - (curY - R.py) - ScaleI(12.0f));
+    R.arrRowH = ScaleI(32.0f);
+    R.arrVisibleRows = max(1, arrListH / R.arrRowH);
+    R.arrListRec = {(float)R.tx, (float)curY, (float)R.tw, (float)arrListH};
+    R.arrBtnUp   = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
+    R.arrBtnDown = {(float)(R.tx + R.tw - ScaleI(24.0f)), (float)(curY + arrListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
+
+    return R;
+}
+
+void drawScrollButtons(Rectangle btnUp, Rectangle btnDown, Vector2 mouse) {
+    bool hovUp = CheckCollisionPointRec(mouse, btnUp);
+    bool hovDn = CheckCollisionPointRec(mouse, btnDown);
+    DrawRectangleRec(btnUp, hovUp ? Color{40, 66, 110, 245} : Color{25, 42, 72, 230});
+    DrawRectangleLinesEx(btnUp, 1.0f, hovUp ? UI_TEXT_ACCENT : UI_PANEL_BORDER);
+    Vector2 uSz = MeasureTextBold("^", ScaleI(13.0f));
+    DrawTextBold("^", (int)(btnUp.x + (btnUp.width - uSz.x) * 0.5f), (int)(btnUp.y + (btnUp.height - uSz.y) * 0.5f), ScaleI(13.0f), UI_TEXT_PRIMARY);
+
+    DrawRectangleRec(btnDown, hovDn ? Color{40, 66, 110, 245} : Color{25, 42, 72, 230});
+    DrawRectangleLinesEx(btnDown, 1.0f, hovDn ? UI_TEXT_ACCENT : UI_PANEL_BORDER);
+    Vector2 dSz = MeasureTextBold("v", ScaleI(13.0f));
+    DrawTextBold("v", (int)(btnDown.x + (btnDown.width - dSz.x) * 0.5f), (int)(btnDown.y + (btnDown.height - dSz.y) * 0.5f), ScaleI(13.0f), UI_TEXT_PRIMARY);
+}
+
+} // namespace
 
 void UIPanel::drawModernPanel(int x, int y, int w, int h, const char* title) {
     DrawRectangle(x, y, w, h, UI_PANEL_COLOR);
@@ -16,70 +458,42 @@ void UIPanel::drawModernPanel(int x, int y, int w, int h, const char* title) {
 }
 
 void UIPanel::drawLeftPanel(SimulationApp* app) {
-    int pw = app->getPanelWidth();
-    int px = ScaleI(14.0f);
-    int py = ScaleI(52.0f);
-    int ph = app->screenH - py - ScaleI(54.0f);
-
-    drawModernPanel(px, py, pw, ph, "THIET LAP & LAP LICH TAU");
-
-    int tx = px + ScaleI(14.0f);
-    int tw = pw - ScaleI(28.0f);
-    int curY = py + ScaleI(46.0f);
+    LeftPanelLayout L = computeLeftLayout(app, app->activeTrainType, app->screenH);
+    drawModernPanel(L.px, L.py, L.pw, L.ph, "THIET LAP & LAP LICH TAU");
 
     const auto& stations = MapDatabase::getStations();
     Vector2 mouse = GetMousePosition();
 
     // ── ĐỀ MỤC 1: CHỌN LOẠI TÀU (3 MÀU) & SỐ HIỆU ───────────────────────────
-    DrawTextBold("1. CHON LOAI TAU & SO HIEU:", tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(24.0f);
+    DrawTextBold("1. CHON LOAI TAU & SO HIEU:", L.tx, L.sec1TitleY, ScaleI(15.0f), UI_TEXT_GOLD);
 
-    struct TypeBtn { TrainType type; const char* name; Color col; const char* spd; };
+    struct TypeBtn { TrainType type; const char* name; Color col; };
     TypeBtn typeBtns[] = {
-        {TrainType::MRT,         "MRT",    Color{255,  75,  75, 255}, "80 km/h"},
-        {TrainType::LRT,         "LRT",    Color{255, 195,  40, 255}, "60 km/h"},
-        {TrainType::LRT_TOURIST, "LRT DL", Color{ 70, 225, 110, 255}, "40 km/h"}
+        {TrainType::MRT,         "MRT",    Color{255,  75,  75, 255}},
+        {TrainType::LRT,         "LRT",    Color{255, 195,  40, 255}},
+        {TrainType::LRT_TOURIST, "LRT DL", Color{ 70, 225, 110, 255}}
     };
-
-    float btnGap = ScaleF(8.0f);
-    float btnW = ((float)tw - btnGap * 2.0f) / 3.0f;
-    float btnH = ScaleF(38.0f);
 
     for (int i = 0; i < 3; ++i) {
         bool act = (app->activeTrainType == typeBtns[i].type);
-        Rectangle r = {(float)tx + i * (btnW + btnGap), (float)curY, btnW, btnH};
+        Rectangle r = L.typeBtnRecs[i];
         bool hov = CheckCollisionPointRec(mouse, r);
 
         Color bg = act ? Color{35, 75, 130, 245} : (hov ? Color{28, 40, 68, 220} : Color{18, 26, 45, 190});
         DrawRectangleRec(r, bg);
         DrawRectangleLinesEx(r, act ? 2.0f : 1.0f, act ? UI_TEXT_GOLD : (hov ? UI_TEXT_ACCENT : Color{60, 90, 140, 180}));
 
-        DrawCircle((int)(r.x + ScaleF(14.0f)), (int)(r.y + btnH * 0.5f), ScaleF(6.0f), typeBtns[i].col);
+        DrawCircle((int)(r.x + ScaleF(14.0f)), (int)(r.y + r.height * 0.5f), ScaleF(6.0f), typeBtns[i].col);
         DrawTextBold(typeBtns[i].name, (int)(r.x + ScaleF(26.0f)), (int)(r.y + ScaleF(9.0f)), ScaleI(14.0f), act ? UI_TEXT_GOLD : UI_TEXT_PRIMARY);
     }
-    curY += (int)btnH + ScaleI(10.0f);
 
     // Hàng chọn số hiệu tàu
-    DrawTextF("Chon so hieu tau (Click de doi so):", tx, curY, ScaleI(12.0f), UI_TEXT_SECONDARY);
-    curY += ScaleI(18.0f);
-
-    int maxNum = (app->activeTrainType == TrainType::MRT) ? 4 : ((app->activeTrainType == TrainType::LRT) ? 11 : 4);
+    DrawTextF("Chon so hieu tau (Click de doi so):", L.tx, L.pillSubtitleY, ScaleI(12.0f), UI_TEXT_SECONDARY);
     string prefix = (app->activeTrainType == TrainType::MRT) ? "MRT-" : ((app->activeTrainType == TrainType::LRT) ? "LRT-" : "DL-");
 
-    int pillsPerRow = (app->activeTrainType == TrainType::LRT) ? 6 : 4;
-    float pillGap = ScaleF(5.0f);
-    float pillH = ScaleF(28.0f);
-
-    for (int n = 1; n <= maxNum; ++n) {
-        int row = (n - 1) / pillsPerRow;
-        int col = (n - 1) % pillsPerRow;
-        int itemsInThisRow = (row == 0 && app->activeTrainType == TrainType::LRT) ? 6 : (app->activeTrainType == TrainType::LRT ? 5 : 4);
-        float pW = ((float)tw - pillGap * (float)(itemsInThisRow - 1)) / (float)itemsInThisRow;
-        float pX = (float)tx + col * (pW + pillGap);
-        float pY = (float)curY + row * (pillH + ScaleF(5.0f));
-
+    for (int n = 1; n <= L.maxNum; ++n) {
+        Rectangle pr = L.pillRecs[n - 1];
         bool act = (app->selectedTrainNum == n);
-        Rectangle pr = {pX, pY, pW, pillH};
         bool hov = CheckCollisionPointRec(mouse, pr);
 
         Color pBg = act ? Color{45, 105, 175, 245} : (hov ? Color{30, 48, 80, 210} : Color{18, 25, 45, 180});
@@ -88,304 +502,311 @@ void UIPanel::drawLeftPanel(SimulationApp* app) {
 
         string lbl = (app->activeTrainType == TrainType::MRT ? "M" : (app->activeTrainType == TrainType::LRT ? "L" : "D")) + to_string(n);
         Vector2 mSz = MeasureTextBold(lbl.c_str(), ScaleI(12.0f));
-        DrawTextBold(lbl.c_str(), (int)(pX + (pW - mSz.x) * 0.5f), (int)(pY + ScaleF(6.0f)), ScaleI(12.0f), act ? UI_TEXT_GOLD : UI_TEXT_PRIMARY);
+        DrawTextBold(lbl.c_str(), (int)(pr.x + (pr.width - mSz.x) * 0.5f), (int)(pr.y + (pr.height - mSz.y) * 0.5f), ScaleI(12.0f), act ? UI_TEXT_GOLD : UI_TEXT_PRIMARY);
     }
-    curY += (app->activeTrainType == TrainType::LRT ? ScaleI(66.0f) : ScaleI(34.0f)) + ScaleI(8.0f);
 
-    DrawLine(px + ScaleI(8.0f), curY, px + pw - ScaleI(8.0f), curY, UI_PANEL_BORDER);
-    curY += ScaleI(10.0f);
+    DrawLine(L.px + ScaleI(8.0f), L.sep1Y, L.px + L.pw - ScaleI(8.0f), L.sep1Y, UI_PANEL_BORDER);
 
     // ── ĐỀ MỤC 2: CHỌN GA ĐẦU (XUẤT PHÁT) ────────────────────────────────────
-    DrawTextBold("2. CHON GA DAU (XUAT PHAT):", tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(20.0f);
+    DrawTextBold("2. CHON GA DAU (XUAT PHAT):", L.tx, L.origTitleY, ScaleI(15.0f), UI_TEXT_GOLD);
 
-    // Banner ga đầu được chọn
     string origName = (app->originIndex >= 0 && app->originIndex < (int)stations.size())
                       ? (stations[app->originIndex].id + " - " + stations[app->originIndex].name) : "Chua chon ga dau";
-    Rectangle bannerOrig = {(float)tx, (float)curY, (float)tw, ScaleF(30.0f)};
-    DrawRectangleRec(bannerOrig, Color{15, 40, 75, 230});
-    DrawRectangleLinesEx(bannerOrig, 1.2f, Color{0, 200, 255, 220});
-    DrawTextBold(origName.c_str(), tx + ScaleI(10.0f), curY + ScaleI(6.0f), ScaleI(13.0f), Color{140, 235, 255, 255});
-    curY += ScaleI(36.0f);
+    DrawRectangleRec(L.origBannerRec, Color{15, 40, 75, 230});
+    DrawRectangleLinesEx(L.origBannerRec, 1.2f, Color{0, 200, 255, 220});
+    string origBannerTxt = fitTextEllipsis(origName, ScaleI(13.0f), L.origBannerRec.width - ScaleF(20.0f), true);
+    DrawTextBold(origBannerTxt.c_str(), (int)L.origBannerRec.x + ScaleI(10.0f), (int)L.origBannerRec.y + ScaleI(6.0f), ScaleI(13.0f), Color{140, 235, 255, 255});
 
-    // Khung cuộn danh sách ga đầu
-    int listH = ScaleI(115.0f);
-    Rectangle origBox = {(float)tx, (float)curY, (float)tw, (float)listH};
-    DrawRectangleRec(origBox, Color{12, 18, 32, 220});
-    DrawRectangleLinesEx(origBox, 1.0f, UI_PANEL_BORDER);
+    vector<int> filteredOrig = filterStationIndices(stations, app->searchOrigin);
+    drawSearchBox(L.origSearchRec, app->searchOrigin, "Tim ga dau (ten hoac ma ga)...",
+                  app->activeSearchField == SearchField::ORIGIN,
+                  (int)filteredOrig.size(), (int)stations.size(), mouse);
 
-    int rowH = ScaleI(28.0f);
-    int visibleRows = listH / rowH;
-    int scrollOrig = clamp(app->scrollOrigin, 0, max(0, (int)stations.size() - visibleRows));
+    DrawRectangleRec(L.origListRec, Color{12, 18, 32, 220});
+    DrawRectangleLinesEx(L.origListRec, 1.0f, UI_PANEL_BORDER);
 
-    for (int i = 0; i < visibleRows && (scrollOrig + i) < (int)stations.size(); ++i) {
-        int idx = scrollOrig + i;
-        bool isSel = (app->originIndex == idx);
-        Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * rowH + 1), (float)tw - ScaleF(28.0f), (float)rowH - 2.0f};
-        bool hov = CheckCollisionPointRec(mouse, rRow);
+    int maxScrollOrig = max(0, (int)filteredOrig.size() - L.visibleRows);
+    int scrollOrig = clamp(app->scrollOrigin, 0, maxScrollOrig);
+    app->scrollOrigin = scrollOrig;
 
-        Station* st = app->graph.getStation(stations[idx].id);
-        bool isBlk = st ? st->isBlocked : false;
+    if (filteredOrig.empty()) {
+        DrawTextF("Khong tim thay ga phu hop!", (int)L.origListRec.x + ScaleI(10.0f), (int)L.origListRec.y + ScaleI(10.0f), ScaleI(12.0f), Color{255, 150, 130, 230});
+    } else {
+        float rowW = L.origListRec.width - ScaleF(28.0f);
+        for (int i = 0; i < L.visibleRows && (scrollOrig + i) < (int)filteredOrig.size(); ++i) {
+            int idx = filteredOrig[scrollOrig + i];
+            bool isSel = (app->originIndex == idx);
+            Rectangle rRow = {L.origListRec.x + 2.0f, L.origListRec.y + i * L.rowH + 1.0f, rowW, (float)L.rowH - 2.0f};
+            bool hov = CheckCollisionPointRec(mouse, rRow);
 
-        if (isSel) {
-            DrawRectangleRec(rRow, Color{25, 75, 135, 240});
-            DrawRectangleLinesEx(rRow, 1.2f, UI_TEXT_GOLD);
-        } else if (hov) {
-            DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            Station* st = app->graph.getStation(stations[idx].id);
+            bool isBlk = st ? st->isBlocked : false;
+
+            if (isSel) {
+                DrawRectangleRec(rRow, Color{25, 75, 135, 240});
+                DrawRectangleLinesEx(rRow, 1.2f, UI_TEXT_GOLD);
+            } else if (hov) {
+                DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            }
+
+            string itemText = fitTextEllipsis(stations[idx].id + ": " + stations[idx].name, ScaleI(12.0f), rowW - ScaleF(12.0f), true);
+            Color txtCol = isSel ? UI_TEXT_GOLD : (isBlk ? Color{255, 95, 95, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
+            DrawTextBold(itemText.c_str(), (int)L.origListRec.x + ScaleI(8.0f), (int)L.origListRec.y + i * L.rowH + ScaleI(6.0f), ScaleI(12.0f), txtCol);
         }
-
-        string itemText = stations[idx].id + ": " + stations[idx].name;
-        Color txtCol = isSel ? UI_TEXT_GOLD : (isBlk ? Color{255, 95, 95, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
-        DrawTextBold(itemText.c_str(), tx + ScaleI(8.0f), curY + i * rowH + ScaleI(6.0f), ScaleI(12.0f), txtCol);
     }
+    drawScrollButtons(L.origBtnUp, L.origBtnDown, mouse);
 
-    // Nút cuộn Lên/Xuống cho ga đầu
-    Rectangle btnOrigUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-    Rectangle btnOrigDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-    DrawRectangleRec(btnOrigUp, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnOrigUp, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("^", (int)btnOrigUp.x + ScaleI(6.0f), (int)btnOrigUp.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-    DrawRectangleRec(btnOrigDown, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnOrigDown, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("v", (int)btnOrigDown.x + ScaleI(6.0f), (int)btnOrigDown.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-
-    curY += listH + ScaleI(8.0f);
-    DrawLine(px + ScaleI(8.0f), curY, px + pw - ScaleI(8.0f), curY, UI_PANEL_BORDER);
-    curY += ScaleI(10.0f);
+    DrawLine(L.px + ScaleI(8.0f), L.sep2Y, L.px + L.pw - ScaleI(8.0f), L.sep2Y, UI_PANEL_BORDER);
 
     // ── ĐỀ MỤC 3: CHỌN GA CUỐI (ĐÍCH ĐẾN) ────────────────────────────────────
-    DrawTextBold("3. CHON GA CUOI (DICH DEN):", tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(20.0f);
+    DrawTextBold("3. CHON GA CUOI (DICH DEN):", L.tx, L.destTitleY, ScaleI(15.0f), UI_TEXT_GOLD);
 
-    // Banner ga cuối được chọn
     string destName = (app->destIndex >= 0 && app->destIndex < (int)stations.size())
                       ? (stations[app->destIndex].id + " - " + stations[app->destIndex].name) : "Chua chon ga dich";
-    Rectangle bannerDest = {(float)tx, (float)curY, (float)tw, ScaleF(30.0f)};
-    DrawRectangleRec(bannerDest, Color{50, 40, 15, 230});
-    DrawRectangleLinesEx(bannerDest, 1.2f, Color{255, 190, 40, 220});
-    DrawTextBold(destName.c_str(), tx + ScaleI(10.0f), curY + ScaleI(6.0f), ScaleI(13.0f), Color{255, 225, 140, 255});
-    curY += ScaleI(36.0f);
+    DrawRectangleRec(L.destBannerRec, Color{50, 40, 15, 230});
+    DrawRectangleLinesEx(L.destBannerRec, 1.2f, Color{255, 190, 40, 220});
+    string destBannerTxt = fitTextEllipsis(destName, ScaleI(13.0f), L.destBannerRec.width - ScaleF(20.0f), true);
+    DrawTextBold(destBannerTxt.c_str(), (int)L.destBannerRec.x + ScaleI(10.0f), (int)L.destBannerRec.y + ScaleI(6.0f), ScaleI(13.0f), Color{255, 225, 140, 255});
 
-    // Khung cuộn danh sách ga cuối
-    Rectangle destBox = {(float)tx, (float)curY, (float)tw, (float)listH};
-    DrawRectangleRec(destBox, Color{12, 18, 32, 220});
-    DrawRectangleLinesEx(destBox, 1.0f, UI_PANEL_BORDER);
+    vector<int> filteredDest = filterStationIndices(stations, app->searchDest);
+    drawSearchBox(L.destSearchRec, app->searchDest, "Tim ga dich (ten hoac ma ga)...",
+                  app->activeSearchField == SearchField::DEST,
+                  (int)filteredDest.size(), (int)stations.size(), mouse);
 
-    int scrollDest = clamp(app->scrollDest, 0, max(0, (int)stations.size() - visibleRows));
+    DrawRectangleRec(L.destListRec, Color{12, 18, 32, 220});
+    DrawRectangleLinesEx(L.destListRec, 1.0f, UI_PANEL_BORDER);
 
-    for (int i = 0; i < visibleRows && (scrollDest + i) < (int)stations.size(); ++i) {
-        int idx = scrollDest + i;
-        bool isSel = (app->destIndex == idx);
-        Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * rowH + 1), (float)tw - ScaleF(28.0f), (float)rowH - 2.0f};
-        bool hov = CheckCollisionPointRec(mouse, rRow);
+    int maxScrollDest = max(0, (int)filteredDest.size() - L.visibleRows);
+    int scrollDest = clamp(app->scrollDest, 0, maxScrollDest);
+    app->scrollDest = scrollDest;
 
-        Station* st = app->graph.getStation(stations[idx].id);
-        bool isBlk = st ? st->isBlocked : false;
+    if (filteredDest.empty()) {
+        DrawTextF("Khong tim thay ga phu hop!", (int)L.destListRec.x + ScaleI(10.0f), (int)L.destListRec.y + ScaleI(10.0f), ScaleI(12.0f), Color{255, 150, 130, 230});
+    } else {
+        float rowW = L.destListRec.width - ScaleF(28.0f);
+        for (int i = 0; i < L.visibleRows && (scrollDest + i) < (int)filteredDest.size(); ++i) {
+            int idx = filteredDest[scrollDest + i];
+            bool isSel = (app->destIndex == idx);
+            Rectangle rRow = {L.destListRec.x + 2.0f, L.destListRec.y + i * L.rowH + 1.0f, rowW, (float)L.rowH - 2.0f};
+            bool hov = CheckCollisionPointRec(mouse, rRow);
 
-        if (isSel) {
-            DrawRectangleRec(rRow, Color{45, 90, 60, 240});
-            DrawRectangleLinesEx(rRow, 1.2f, UI_TEXT_GOLD);
-        } else if (hov) {
-            DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            Station* st = app->graph.getStation(stations[idx].id);
+            bool isBlk = st ? st->isBlocked : false;
+
+            if (isSel) {
+                DrawRectangleRec(rRow, Color{45, 90, 60, 240});
+                DrawRectangleLinesEx(rRow, 1.2f, UI_TEXT_GOLD);
+            } else if (hov) {
+                DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            }
+
+            string itemText = fitTextEllipsis(stations[idx].id + ": " + stations[idx].name, ScaleI(12.0f), rowW - ScaleF(12.0f), true);
+            Color txtCol = isSel ? UI_TEXT_GOLD : (isBlk ? Color{255, 95, 95, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
+            DrawTextBold(itemText.c_str(), (int)L.destListRec.x + ScaleI(8.0f), (int)L.destListRec.y + i * L.rowH + ScaleI(6.0f), ScaleI(12.0f), txtCol);
         }
-
-        string itemText = stations[idx].id + ": " + stations[idx].name;
-        Color txtCol = isSel ? UI_TEXT_GOLD : (isBlk ? Color{255, 95, 95, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
-        DrawTextBold(itemText.c_str(), tx + ScaleI(8.0f), curY + i * rowH + ScaleI(6.0f), ScaleI(12.0f), txtCol);
     }
-
-    // Nút cuộn Lên/Xuống cho ga cuối
-    Rectangle btnDestUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-    Rectangle btnDestDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-    DrawRectangleRec(btnDestUp, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnDestUp, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("^", (int)btnDestUp.x + ScaleI(6.0f), (int)btnDestUp.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-    DrawRectangleRec(btnDestDown, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnDestDown, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("v", (int)btnDestDown.x + ScaleI(6.0f), (int)btnDestDown.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-
-    curY += listH + ScaleI(10.0f);
+    drawScrollButtons(L.destBtnUp, L.destBtnDown, mouse);
 
     // Thông tin lộ trình Dijkstra tính toán
-    Rectangle bannerRoute = {(float)tx, (float)curY, (float)tw, ScaleF(28.0f)};
     if (!app->currentPath.empty()) {
-        DrawRectangleRec(bannerRoute, Color{15, 50, 40, 220});
-        DrawRectangleLinesEx(bannerRoute, 1.0f, Color{60, 200, 130, 200});
-        string rInfo = "Lo trinh hop le: " + to_string(app->currentPath.size()) + " ga | Tau: " + prefix + to_string(app->selectedTrainNum);
-        DrawTextBold(rInfo.c_str(), tx + ScaleI(8.0f), curY + ScaleI(6.0f), ScaleI(13.0f), Color{120, 255, 180, 255});
+        DrawRectangleRec(L.routeBannerRec, Color{15, 50, 40, 220});
+        DrawRectangleLinesEx(L.routeBannerRec, 1.0f, Color{60, 200, 130, 200});
+        char distBuf[24], minBuf[24];
+        snprintf(distBuf, sizeof(distBuf), "%.1f", app->currentTotalDistKm);
+        snprintf(minBuf, sizeof(minBuf), "%.1f", app->currentTotalMin);
+        string rInfo = "Lo trinh: " + to_string(app->currentPath.size()) + " ga | " + distBuf + " km (~" + minBuf + " ph) | " + prefix + to_string(app->selectedTrainNum);
+        DrawTextBold(rInfo.c_str(), (int)L.routeBannerRec.x + ScaleI(8.0f), (int)L.routeBannerRec.y + ScaleI(6.0f), ScaleI(12.0f), Color{120, 255, 180, 255});
     } else {
-        DrawRectangleRec(bannerRoute, Color{60, 20, 20, 220});
-        DrawRectangleLinesEx(bannerRoute, 1.0f, Color{255, 70, 70, 200});
-        DrawTextBold("CANH BAO: Khong co duong di (Ga bi tac nghen)!", tx + ScaleI(8.0f), curY + ScaleI(6.0f), ScaleI(13.0f), Color{255, 140, 140, 255});
+        DrawRectangleRec(L.routeBannerRec, Color{60, 20, 20, 220});
+        DrawRectangleLinesEx(L.routeBannerRec, 1.0f, Color{255, 70, 70, 200});
+        DrawTextBold("CANH BAO: Khong co duong di (Ga bi tac nghen)!", (int)L.routeBannerRec.x + ScaleI(8.0f), (int)L.routeBannerRec.y + ScaleI(6.0f), ScaleI(13.0f), Color{255, 140, 140, 255});
     }
-    curY += ScaleI(34.0f);
 
     // ── NÚT LƯU CHUYẾN TÀU (SAVE) ─────────────────────────────────────────────
-    Rectangle btnSave = {(float)tx, (float)curY, (float)tw, ScaleF(40.0f)};
-    bool hovSave = CheckCollisionPointRec(mouse, btnSave);
-    DrawRectangleRec(btnSave, hovSave ? Color{35, 120, 70, 255} : Color{25, 95, 55, 240});
-    DrawRectangleLinesEx(btnSave, 1.5f, Color{80, 240, 140, 255});
-    DrawTextBold("+ LUU CHUYEN TAU NAY (ENTER)", (int)btnSave.x + ScaleI(28.0f), (int)btnSave.y + ScaleI(11.0f), ScaleI(15.0f), Color{200, 255, 220, 255});
-    curY += ScaleI(48.0f);
+    bool hovSave = CheckCollisionPointRec(mouse, L.btnSaveRec);
+    DrawRectangleRec(L.btnSaveRec, hovSave ? Color{35, 120, 70, 255} : Color{25, 95, 55, 240});
+    DrawRectangleLinesEx(L.btnSaveRec, 1.5f, Color{80, 240, 140, 255});
+    const char* saveTxt = "+ LUU CHUYEN TAU NAY (ENTER)";
+    Vector2 saveSz = MeasureTextBold(saveTxt, ScaleI(15.0f));
+    DrawTextBold(saveTxt,
+                 (int)(L.btnSaveRec.x + (L.btnSaveRec.width - saveSz.x) * 0.5f),
+                 (int)(L.btnSaveRec.y + (L.btnSaveRec.height - saveSz.y) * 0.5f),
+                 ScaleI(15.0f), Color{200, 255, 220, 255});
 
     // ── NÚT XUẤT PHÁT TẤT CẢ (RUN) ───────────────────────────────────────────
-    Rectangle btnLaunch = {(float)tx, (float)curY, (float)tw, ScaleF(42.0f)};
-    bool hovLaunch = CheckCollisionPointRec(mouse, btnLaunch);
-    DrawRectangleRec(btnLaunch, hovLaunch ? Color{180, 115, 25, 255} : Color{150, 95, 20, 240});
-    DrawRectangleLinesEx(btnLaunch, 1.8f, UI_TEXT_GOLD);
+    bool hovLaunch = CheckCollisionPointRec(mouse, L.btnLaunchRec);
+    DrawRectangleRec(L.btnLaunchRec, hovLaunch ? Color{180, 115, 25, 255} : Color{150, 95, 20, 240});
+    DrawRectangleLinesEx(L.btnLaunchRec, 1.8f, UI_TEXT_GOLD);
     string lTxt = ">> XUAT PHAT (" + to_string(app->pendingFleet.size()) + " TAU CHO) [SPACE]";
-    DrawTextBold(lTxt.c_str(), (int)btnLaunch.x + ScaleI(20.0f), (int)btnLaunch.y + ScaleI(12.0f), ScaleI(15.0f), Color{255, 245, 180, 255});
+    Vector2 lSz = MeasureTextBold(lTxt.c_str(), ScaleI(15.0f));
+    DrawTextBold(lTxt.c_str(),
+                 (int)(L.btnLaunchRec.x + (L.btnLaunchRec.width - lSz.x) * 0.5f),
+                 (int)(L.btnLaunchRec.y + (L.btnLaunchRec.height - lSz.y) * 0.5f),
+                 ScaleI(15.0f), Color{255, 245, 180, 255});
 }
 
 void UIPanel::drawRightPanel(SimulationApp* app) {
-    int pw = app->getPanelWidth();
-    int px = app->screenW - pw - ScaleI(14.0f);
-    int py = ScaleI(52.0f);
-    int ph = app->screenH - py - ScaleI(54.0f);
-
-    drawModernPanel(px, py, pw, ph, "GIAM SAT & DIEU HANH MANG LUOI");
-
-    int tx = px + ScaleI(14.0f);
-    int tw = pw - ScaleI(28.0f);
-    int curY = py + ScaleI(46.0f);
+    RightPanelLayout R = computeRightLayout(app, app->screenW, app->screenH);
+    drawModernPanel(R.px, R.py, R.pw, R.ph, "GIAM SAT & DIEU HANH MANG LUOI");
 
     const auto& stations = MapDatabase::getStations();
     Vector2 mouse = GetMousePosition();
 
     // ── ĐỀ MỤC 1: CHỌN GA BỊ TẮC NGHẼN / SỰ CỐ ──────────────────────────────
-    DrawTextBold("1. GA BI TAC NGHEN / SU CO:", tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(20.0f);
-    DrawTextF("Click dong de Bat/Tat su co (tranh ga):", tx, curY, ScaleI(12.0f), UI_TEXT_SECONDARY);
-    curY += ScaleI(18.0f);
+    DrawTextBold("1. GA BI TAC NGHEN / SU CO:", R.tx, R.blkTitleY, ScaleI(15.0f), UI_TEXT_GOLD);
+    DrawTextF("Click dong de Bat/Tat su co (tranh ga):", R.tx, R.blkHintY, ScaleI(12.0f), UI_TEXT_SECONDARY);
 
-    int blockListH = ScaleI(125.0f);
-    Rectangle blockBox = {(float)tx, (float)curY, (float)tw, (float)blockListH};
-    DrawRectangleRec(blockBox, Color{12, 18, 32, 220});
-    DrawRectangleLinesEx(blockBox, 1.0f, UI_PANEL_BORDER);
+    vector<int> filteredBlk = filterStationIndices(stations, app->searchBlocked);
+    drawSearchBox(R.blkSearchRec, app->searchBlocked, "Tim ga tac nghen (ten hoac ma ga)...",
+                  app->activeSearchField == SearchField::BLOCKED,
+                  (int)filteredBlk.size(), (int)stations.size(), mouse);
 
-    int bRowH = ScaleI(30.0f);
-    int bVisibleRows = blockListH / bRowH;
-    int scrollBlk = clamp(app->scrollBlocked, 0, max(0, (int)stations.size() - bVisibleRows));
+    DrawRectangleRec(R.blkListRec, Color{12, 18, 32, 220});
+    DrawRectangleLinesEx(R.blkListRec, 1.0f, UI_PANEL_BORDER);
 
-    for (int i = 0; i < bVisibleRows && (scrollBlk + i) < (int)stations.size(); ++i) {
-        int idx = scrollBlk + i;
-        Station* st = app->graph.getStation(stations[idx].id);
-        bool blk = st ? st->isBlocked : false;
+    int maxScrollBlk = max(0, (int)filteredBlk.size() - R.blkVisibleRows);
+    int scrollBlk = clamp(app->scrollBlocked, 0, maxScrollBlk);
+    app->scrollBlocked = scrollBlk;
 
-        Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * bRowH + 1), (float)tw - ScaleF(28.0f), (float)bRowH - 2.0f};
-        bool hov = CheckCollisionPointRec(mouse, rRow);
+    if (filteredBlk.empty()) {
+        DrawTextF("Khong tim thay ga phu hop!", (int)R.blkListRec.x + ScaleI(10.0f), (int)R.blkListRec.y + ScaleI(10.0f), ScaleI(12.0f), Color{255, 150, 130, 230});
+    } else {
+        for (int i = 0; i < R.blkVisibleRows && (scrollBlk + i) < (int)filteredBlk.size(); ++i) {
+            int idx = filteredBlk[scrollBlk + i];
+            Station* st = app->graph.getStation(stations[idx].id);
+            bool blk = st ? st->isBlocked : false;
 
-        if (blk) {
-            DrawRectangleRec(rRow, Color{60, 20, 20, 220});
-            DrawRectangleLinesEx(rRow, 1.0f, Color{255, 60, 60, 180});
-        } else if (hov) {
-            DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            Rectangle rRow = {R.blkListRec.x + 2.0f, R.blkListRec.y + i * R.blkRowH + 1.0f, R.blkListRec.width - ScaleF(28.0f), (float)R.blkRowH - 2.0f};
+            bool hov = CheckCollisionPointRec(mouse, rRow);
+
+            if (blk) {
+                DrawRectangleRec(rRow, Color{60, 20, 20, 220});
+                DrawRectangleLinesEx(rRow, 1.0f, Color{255, 60, 60, 180});
+            } else if (hov) {
+                DrawRectangleRec(rRow, Color{25, 40, 65, 200});
+            }
+
+            Rectangle rTgl = {(float)(R.tx + R.tw - ScaleI(138.0f)), R.blkListRec.y + i * R.blkRowH + ScaleF(3.0f), ScaleF(108.0f), ScaleF(23.0f)};
+
+            // Cắt gọn tên ga bằng "..." để không đè lên nút trạng thái
+            float labelMaxW = max(10.0f, rTgl.x - (R.blkListRec.x + ScaleF(8.0f)) - ScaleF(6.0f));
+            string sLabel = fitTextEllipsis(stations[idx].id + ": " + stations[idx].name, ScaleI(12.0f), labelMaxW, true);
+            DrawTextBold(sLabel.c_str(), (int)R.blkListRec.x + ScaleI(8.0f), (int)R.blkListRec.y + i * R.blkRowH + ScaleI(7.0f), ScaleI(12.0f), blk ? Color{255, 120, 120, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
+
+            // Nút toggle trạng thái to, rõ
+            DrawRectangleRec(rTgl, blk ? Color{200, 40, 40, 245} : Color{35, 52, 78, 220});
+            DrawRectangleLinesEx(rTgl, 1.2f, blk ? Color{255, 120, 120, 255} : Color{70, 105, 150, 190});
+            const char* tTxt = blk ? "TAC NGHEN" : "BINH THUONG";
+            Vector2 tSz = MeasureTextBold(tTxt, ScaleI(11.0f));
+            DrawTextBold(tTxt,
+                         (int)(rTgl.x + (rTgl.width - tSz.x) * 0.5f),
+                         (int)(rTgl.y + (rTgl.height - tSz.y) * 0.5f),
+                         ScaleI(11.0f), blk ? Color{255, 255, 255, 255} : UI_TEXT_SECONDARY);
         }
-
-        string sLabel = stations[idx].id + ": " + stations[idx].name;
-        DrawTextBold(sLabel.c_str(), tx + ScaleI(8.0f), curY + i * bRowH + ScaleI(7.0f), ScaleI(12.0f), blk ? Color{255, 120, 120, 255} : (hov ? UI_TEXT_ACCENT : UI_TEXT_PRIMARY));
-
-        // Nút toggle trạng thái to, rõ
-        Rectangle rTgl = {(float)(tx + tw - ScaleI(140.0f)), (float)(curY + i * bRowH + ScaleI(3.0f)), ScaleF(110.0f), ScaleF(23.0f)};
-        DrawRectangleRec(rTgl, blk ? Color{200, 40, 40, 245} : Color{35, 52, 78, 220});
-        DrawRectangleLinesEx(rTgl, 1.2f, blk ? Color{255, 120, 120, 255} : Color{70, 105, 150, 190});
-        const char* tTxt = blk ? "TAC NGHEN" : "BINH THUONG";
-        DrawTextBold(tTxt, (int)(rTgl.x + ScaleF(10.0f)), (int)(rTgl.y + ScaleF(4.0f)), ScaleI(11.0f), blk ? Color{255, 255, 255, 255} : UI_TEXT_SECONDARY);
     }
+    drawScrollButtons(R.blkBtnUp, R.blkBtnDown, mouse);
 
-    // Nút cuộn cho bảng sự cố
-    Rectangle btnBlkUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
-    Rectangle btnBlkDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + blockListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
-    DrawRectangleRec(btnBlkUp, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnBlkUp, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("^", (int)btnBlkUp.x + ScaleI(6.0f), (int)btnBlkUp.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-    DrawRectangleRec(btnBlkDown, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnBlkDown, 1.0f, UI_PANEL_BORDER);
-    DrawTextBold("v", (int)btnBlkDown.x + ScaleI(6.0f), (int)btnBlkDown.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-
-    curY += blockListH + ScaleI(10.0f);
-    DrawLine(px + ScaleI(8.0f), curY, px + pw - ScaleI(8.0f), curY, UI_PANEL_BORDER);
-    curY += ScaleI(10.0f);
+    DrawLine(R.px + ScaleI(8.0f), R.sep1Y, R.px + R.pw - ScaleI(8.0f), R.sep1Y, UI_PANEL_BORDER);
 
     // ── ĐỀ MỤC 2: DANH SÁCH TÀU ĐÃ SAVE KHI ADD ──────────────────────────────
     string fleetHeader = "2. DANH SACH TAU DA LUU (" + to_string(app->pendingFleet.size()) + "):";
-    DrawTextBold(fleetHeader.c_str(), tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(20.0f);
+    DrawTextBold(fleetHeader.c_str(), R.tx, R.fleetTitleY, ScaleI(15.0f), UI_TEXT_GOLD);
+    if (!app->pendingFleet.empty()) {
+        bool hovClr = CheckCollisionPointRec(mouse, R.fleetClearBtnRec);
+        DrawRectangleRec(R.fleetClearBtnRec, hovClr ? Color{140, 38, 38, 240} : Color{55, 28, 36, 220});
+        DrawRectangleLinesEx(R.fleetClearBtnRec, 1.0f, hovClr ? Color{255, 110, 110, 255} : Color{160, 70, 80, 200});
+        Vector2 cSz = MeasureTextBold("Xoa het", ScaleI(11.0f));
+        DrawTextBold("Xoa het",
+                     (int)(R.fleetClearBtnRec.x + (R.fleetClearBtnRec.width - cSz.x) * 0.5f),
+                     (int)(R.fleetClearBtnRec.y + (R.fleetClearBtnRec.height - cSz.y) * 0.5f),
+                     ScaleI(11.0f), Color{255, 210, 210, 255});
+    }
 
-    int fleetListH = ScaleI(125.0f);
-    Rectangle fleetBox = {(float)tx, (float)curY, (float)tw, (float)fleetListH};
-    DrawRectangleRec(fleetBox, Color{12, 18, 32, 220});
-    DrawRectangleLinesEx(fleetBox, 1.0f, UI_PANEL_BORDER);
+    DrawRectangleRec(R.fleetListRec, Color{12, 18, 32, 220});
+    DrawRectangleLinesEx(R.fleetListRec, 1.0f, UI_PANEL_BORDER);
 
     if (app->pendingFleet.empty()) {
-        DrawTextF("Chua co tau nao duoc luu.", tx + ScaleI(10.0f), curY + ScaleI(16.0f), ScaleI(13.0f), UI_TEXT_SECONDARY);
-        DrawTextF("Chon ga & bam [LUU CHUYEN TAU] de them.", tx + ScaleI(10.0f), curY + ScaleI(38.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
+        DrawTextF("Chua co tau nao duoc luu.", (int)R.fleetListRec.x + ScaleI(10.0f), (int)R.fleetListRec.y + ScaleI(14.0f), ScaleI(13.0f), UI_TEXT_SECONDARY);
+        DrawTextF("Chon ga & bam [LUU CHUYEN TAU] de them.", (int)R.fleetListRec.x + ScaleI(10.0f), (int)R.fleetListRec.y + ScaleI(36.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
     } else {
-        int fRowH = ScaleI(30.0f);
-        int fVis = fleetListH / fRowH;
-        int scrollSaved = clamp(app->scrollSaved, 0, max(0, (int)app->pendingFleet.size() - fVis));
+        int maxScrollSaved = max(0, (int)app->pendingFleet.size() - R.fleetVisibleRows);
+        int scrollSaved = clamp(app->scrollSaved, 0, maxScrollSaved);
+        app->scrollSaved = scrollSaved;
 
-        for (int i = 0; i < fVis && (scrollSaved + i) < (int)app->pendingFleet.size(); ++i) {
+        for (int i = 0; i < R.fleetVisibleRows && (scrollSaved + i) < (int)app->pendingFleet.size(); ++i) {
             int idx = scrollSaved + i;
             const auto& qd = app->pendingFleet[idx];
-            Color tc = (qd.type == TrainType::MRT) ? Color{255, 80, 80, 255} : (qd.type == TrainType::LRT ? Color{255, 195, 40, 255} : Color{80, 225, 110, 255});
+            bool isBlockedRoute = (qd.path.size() < 2);
+            Color tc = isBlockedRoute ? Color{255, 95, 95, 255}
+                                      : ((qd.type == TrainType::MRT) ? Color{255, 80, 80, 255}
+                                                                     : (qd.type == TrainType::LRT ? Color{255, 195, 40, 255} : Color{80, 225, 110, 255}));
 
-            DrawCircle(tx + ScaleI(12.0f), curY + i * fRowH + ScaleI(15.0f), ScaleF(5.0f), tc);
-            string rowTxt = qd.trainId + ": " + qd.startStation->id + " -> " + qd.endStation->id;
-            DrawTextBold(rowTxt.c_str(), tx + ScaleI(24.0f), curY + i * fRowH + ScaleI(7.0f), ScaleI(13.0f), tc);
+            float rowY = R.fleetListRec.y + i * R.fleetRowH;
+            Rectangle btnDel = {(float)(R.tx + R.tw - ScaleI(50.0f)), rowY + ScaleF(4.0f), ScaleF(22.0f), ScaleF(22.0f)};
 
-            // Nút xóa riêng lẻ [X]
-            Rectangle btnDel = {(float)(tx + tw - ScaleI(44.0f)), (float)(curY + i * fRowH + ScaleI(4.0f)), ScaleF(22.0f), ScaleF(22.0f)};
+            float textMaxW = max(10.0f, btnDel.x - (R.fleetListRec.x + ScaleF(24.0f)) - ScaleF(6.0f));
+            DrawCircle((int)R.fleetListRec.x + ScaleI(12.0f), (int)rowY + ScaleI(15.0f), ScaleF(5.0f), tc);
+            string rowTxt;
+            if (isBlockedRoute) {
+                rowTxt = qd.trainId + ": " + qd.startStation->id + "->" + qd.endStation->id + " [BI CHAN]";
+            } else {
+                char qdBuf[24];
+                snprintf(qdBuf, sizeof(qdBuf), "%.1f", qd.totalDistanceKm);
+                rowTxt = qd.trainId + ": " + qd.startStation->id + "->" + qd.endStation->id + " (" + qdBuf + "km)";
+            }
+            string fittedRowTxt = fitTextEllipsis(rowTxt, ScaleI(12.0f), textMaxW, true);
+            DrawTextBold(fittedRowTxt.c_str(), (int)R.fleetListRec.x + ScaleI(24.0f), (int)rowY + ScaleI(7.0f), ScaleI(12.0f), tc);
+
+            // Nút xóa riêng lẻ [x]
             bool hovDel = CheckCollisionPointRec(mouse, btnDel);
             DrawRectangleRec(btnDel, hovDel ? Color{140, 30, 30, 240} : Color{80, 25, 25, 220});
             DrawRectangleLinesEx(btnDel, 1.0f, Color{240, 70, 70, 220});
             DrawTextBold("x", (int)btnDel.x + ScaleI(6.0f), (int)btnDel.y + ScaleI(3.0f), ScaleI(12.0f), Color{255, 200, 200, 255});
         }
-
-        // Nút cuộn cho bảng tàu lưu
-        Rectangle btnSavedUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
-        Rectangle btnSavedDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + fleetListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
-        DrawRectangleRec(btnSavedUp, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnSavedUp, 1.0f, UI_PANEL_BORDER);
-        DrawTextBold("^", (int)btnSavedUp.x + ScaleI(6.0f), (int)btnSavedUp.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-        DrawRectangleRec(btnSavedDown, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnSavedDown, 1.0f, UI_PANEL_BORDER);
-        DrawTextBold("v", (int)btnSavedDown.x + ScaleI(6.0f), (int)btnSavedDown.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
+        drawScrollButtons(R.fleetBtnUp, R.fleetBtnDown, mouse);
     }
 
-    curY += fleetListH + ScaleI(10.0f);
-    DrawLine(px + ScaleI(8.0f), curY, px + pw - ScaleI(8.0f), curY, UI_PANEL_BORDER);
-    curY += ScaleI(10.0f);
+    DrawLine(R.px + ScaleI(8.0f), R.sep2Y, R.px + R.pw - ScaleI(8.0f), R.sep2Y, UI_PANEL_BORDER);
 
     // ── ĐỀ MỤC 3: BẢNG THÔNG BÁO TÀU NÀO ĐÃ ĐẾN NƠI ─────────────────────────
     string arrHeader = "3. THONG BAO TAU DA DEN NOI (" + to_string(app->arrivedFleet.size()) + "):";
-    DrawTextBold(arrHeader.c_str(), tx, curY, ScaleI(15.0f), UI_TEXT_GOLD);
-    curY += ScaleI(20.0f);
+    DrawTextBold(arrHeader.c_str(), R.tx, R.arrTitleY, ScaleI(15.0f), UI_TEXT_GOLD);
+    if (!app->arrivedFleet.empty()) {
+        bool hovClr = CheckCollisionPointRec(mouse, R.arrClearBtnRec);
+        DrawRectangleRec(R.arrClearBtnRec, hovClr ? Color{140, 38, 38, 240} : Color{55, 28, 36, 220});
+        DrawRectangleLinesEx(R.arrClearBtnRec, 1.0f, hovClr ? Color{255, 110, 110, 255} : Color{160, 70, 80, 200});
+        Vector2 cSz = MeasureTextBold("Xoa het", ScaleI(11.0f));
+        DrawTextBold("Xoa het",
+                     (int)(R.arrClearBtnRec.x + (R.arrClearBtnRec.width - cSz.x) * 0.5f),
+                     (int)(R.arrClearBtnRec.y + (R.arrClearBtnRec.height - cSz.y) * 0.5f),
+                     ScaleI(11.0f), Color{255, 210, 210, 255});
+    }
 
-    int arrListH = ph - (curY - py) - ScaleI(14.0f);
-    Rectangle arrBox = {(float)tx, (float)curY, (float)tw, (float)arrListH};
-    DrawRectangleRec(arrBox, Color{12, 18, 32, 220});
-    DrawRectangleLinesEx(arrBox, 1.0f, UI_PANEL_BORDER);
+    DrawRectangleRec(R.arrListRec, Color{12, 18, 32, 220});
+    DrawRectangleLinesEx(R.arrListRec, 1.0f, UI_PANEL_BORDER);
 
     if (app->arrivedFleet.empty()) {
-        DrawTextF("Chua co tau nao hoan thanh hanh trinh.", tx + ScaleI(10.0f), curY + ScaleI(18.0f), ScaleI(13.0f), UI_TEXT_SECONDARY);
+        DrawTextF("Chua co tau nao hoan thanh hanh trinh.", (int)R.arrListRec.x + ScaleI(10.0f), (int)R.arrListRec.y + ScaleI(16.0f), ScaleI(13.0f), UI_TEXT_SECONDARY);
     } else {
-        int aRowH = ScaleI(32.0f);
-        int aVis = arrListH / aRowH;
-        int scrollArr = clamp(app->scrollArrived, 0, max(0, (int)app->arrivedFleet.size() - aVis));
+        int maxScrollArr = max(0, (int)app->arrivedFleet.size() - R.arrVisibleRows);
+        int scrollArr = clamp(app->scrollArrived, 0, maxScrollArr);
+        app->scrollArrived = scrollArr;
 
-        for (int i = 0; i < aVis && (scrollArr + i) < (int)app->arrivedFleet.size(); ++i) {
+        float rowW = R.arrListRec.width - ScaleF(28.0f);
+        for (int i = 0; i < R.arrVisibleRows && (scrollArr + i) < (int)app->arrivedFleet.size(); ++i) {
             int idx = scrollArr + i;
             const auto& arr = app->arrivedFleet[idx];
 
-            Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * aRowH + 1), (float)tw - ScaleF(28.0f), (float)aRowH - 2.0f};
+            Rectangle rRow = {R.arrListRec.x + 2.0f, R.arrListRec.y + i * R.arrRowH + 1.0f, rowW, (float)R.arrRowH - 2.0f};
             DrawRectangleRec(rRow, Color{18, 55, 35, 230});
             DrawRectangleLinesEx(rRow, 1.0f, Color{60, 200, 110, 180});
 
-            DrawTextBold("[v]", tx + ScaleI(8.0f), curY + i * aRowH + ScaleI(7.0f), ScaleI(14.0f), Color{100, 255, 160, 255});
-            string line = arr.trainId + " da cap ben: " + arr.destName;
-            DrawTextBold(line.c_str(), tx + ScaleI(32.0f), curY + i * aRowH + ScaleI(7.0f), ScaleI(13.0f), Color{220, 255, 230, 255});
+            DrawTextBold("[v]", (int)R.arrListRec.x + ScaleI(8.0f), (int)R.arrListRec.y + i * R.arrRowH + ScaleI(7.0f), ScaleI(14.0f), Color{100, 255, 160, 255});
+            string rawLine = arr.trainId + (arr.originId.empty() ? " -> " : (" (" + arr.originId + " -> ")) + arr.destName + (arr.originId.empty() ? "" : ")");
+            string line = fitTextEllipsis(rawLine, ScaleI(12.0f), rowW - ScaleF(38.0f), true);
+            DrawTextBold(line.c_str(), (int)R.arrListRec.x + ScaleI(32.0f), (int)R.arrListRec.y + i * R.arrRowH + ScaleI(7.0f), ScaleI(12.0f), Color{220, 255, 230, 255});
         }
-
-        // Nút cuộn cho bảng về đích
-        Rectangle btnArrUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
-        Rectangle btnArrDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + arrListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
-        DrawRectangleRec(btnArrUp, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnArrUp, 1.0f, UI_PANEL_BORDER);
-        DrawTextBold("^", (int)btnArrUp.x + ScaleI(6.0f), (int)btnArrUp.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
-        DrawRectangleRec(btnArrDown, Color{25, 42, 72, 230}); DrawRectangleLinesEx(btnArrDown, 1.0f, UI_PANEL_BORDER);
-        DrawTextBold("v", (int)btnArrDown.x + ScaleI(6.0f), (int)btnArrDown.y + ScaleI(12.0f), ScaleI(13.0f), UI_TEXT_PRIMARY);
+        drawScrollButtons(R.arrBtnUp, R.arrBtnDown, mouse);
     }
 }
 
@@ -400,145 +821,216 @@ void UIPanel::drawStatusBar(SimulationApp* app) {
     DrawTextBold(stat.c_str(), (int)(app->screenW - MeasureTextBold(stat.c_str(), ScaleI(13.0f)).x - ScaleI(20.0f)), by + ScaleI(14.0f), ScaleI(13.0f), UI_TEXT_SECONDARY);
 }
 
+bool UIPanel::handleKeyboardInput(SimulationApp* app, float dt) {
+    if (app->activeSearchField == SearchField::NONE) {
+        // Xả bộ đệm ký tự tồn đọng từ các phím tắt để không bị lọt vào ô tìm kiếm khi vừa click
+        while (GetCharPressed() > 0) {}
+        app->backspaceHoldTimer = 0.0f;
+        app->backspaceRepeatTimer = 0.0f;
+        return false;
+    }
+
+    string* queryPtr = nullptr;
+    int* scrollPtr = nullptr;
+    if (app->activeSearchField == SearchField::ORIGIN) {
+        queryPtr = &app->searchOrigin;
+        scrollPtr = &app->scrollOrigin;
+    } else if (app->activeSearchField == SearchField::DEST) {
+        queryPtr = &app->searchDest;
+        scrollPtr = &app->scrollDest;
+    } else if (app->activeSearchField == SearchField::BLOCKED) {
+        queryPtr = &app->searchBlocked;
+        scrollPtr = &app->scrollBlocked;
+    }
+
+    if (!queryPtr) return false;
+
+    // ESC hoặc ENTER để thoát khỏi ô tìm kiếm
+    if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+        app->activeSearchField = SearchField::NONE;
+        app->backspaceHoldTimer = 0.0f;
+        app->backspaceRepeatTimer = 0.0f;
+        while (GetCharPressed() > 0) {}
+        return true;
+    }
+
+    // TAB để chuyển nhanh giữa 3 ô tìm kiếm
+    if (IsKeyPressed(KEY_TAB)) {
+        if (app->activeSearchField == SearchField::ORIGIN)       app->activeSearchField = SearchField::DEST;
+        else if (app->activeSearchField == SearchField::DEST)    app->activeSearchField = SearchField::BLOCKED;
+        else if (app->activeSearchField == SearchField::BLOCKED) app->activeSearchField = SearchField::ORIGIN;
+        app->backspaceHoldTimer = 0.0f;
+        app->backspaceRepeatTimer = 0.0f;
+        while (GetCharPressed() > 0) {}
+        return true;
+    }
+
+    // Ctrl + Backspace để xóa nhanh toàn bộ từ khóa
+    bool ctrlDown = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (ctrlDown && IsKeyPressed(KEY_BACKSPACE)) {
+        if (!queryPtr->empty()) {
+            queryPtr->clear();
+            *scrollPtr = 0;
+        }
+        return true;
+    }
+
+    // Nhận các ký tự gõ từ bàn phím
+    int ch = GetCharPressed();
+    while (ch > 0) {
+        if (ch >= 32 && ch <= 126 && queryPtr->size() < 40) {
+            queryPtr->push_back((char)ch);
+            *scrollPtr = 0;
+        }
+        ch = GetCharPressed();
+    }
+
+    // Xóa ký tự bằng Backspace (hỗ trợ nhấn giữ để xóa liên tục)
+    if (IsKeyPressed(KEY_BACKSPACE)) {
+        if (!queryPtr->empty()) {
+            queryPtr->pop_back();
+            *scrollPtr = 0;
+        }
+        app->backspaceHoldTimer = 0.0f;
+        app->backspaceRepeatTimer = 0.0f;
+    } else if (IsKeyDown(KEY_BACKSPACE)) {
+        app->backspaceHoldTimer += dt;
+        if (app->backspaceHoldTimer >= 0.35f) {
+            app->backspaceRepeatTimer += dt;
+            while (app->backspaceRepeatTimer >= 0.045f) {
+                app->backspaceRepeatTimer -= 0.045f;
+                if (!queryPtr->empty()) {
+                    queryPtr->pop_back();
+                    *scrollPtr = 0;
+                }
+            }
+        }
+    } else {
+        app->backspaceHoldTimer = 0.0f;
+        app->backspaceRepeatTimer = 0.0f;
+    }
+
+    return true;
+}
+
 bool UIPanel::handleMouseInteraction(SimulationApp* app) {
     Vector2 m = GetMousePosition();
     float wheel = GetMouseWheelMove();
+    bool leftClicked = IsMouseButtonPressed(MOUSE_LEFT_BUTTON);
 
-    int pw = app->getPanelWidth();
-    int leftPx = ScaleI(14.0f), leftPy = ScaleI(52.0f), leftPh = app->screenH - leftPy - ScaleI(54.0f);
-    Rectangle leftRec = {(float)leftPx, (float)leftPy, (float)pw, (float)leftPh};
-
-    int rightPx = app->screenW - pw - ScaleI(14.0f), rightPy = ScaleI(52.0f), rightPh = app->screenH - rightPy - ScaleI(54.0f);
-    Rectangle rightRec = {(float)rightPx, (float)rightPy, (float)pw, (float)rightPh};
+    LeftPanelLayout L = computeLeftLayout(app, app->activeTrainType, app->screenH);
+    RightPanelLayout R = computeRightLayout(app, app->screenW, app->screenH);
 
     const auto& stations = MapDatabase::getStations();
 
     // ── XỬ LÝ TRÊN BẢNG BÊN TRÁI ─────────────────────────────────────────────
-    if (CheckCollisionPointRec(m, leftRec)) {
-        int tx = leftPx + ScaleI(14.0f);
-        int tw = pw - ScaleI(28.0f);
-        int curY = leftPy + ScaleI(46.0f);
+    if (CheckCollisionPointRec(m, L.panelRec)) {
+        // Kiểm tra click vào 2 ô tìm kiếm ga đầu / ga cuối trước
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, L.origSearchRec)) {
+                if (!app->searchOrigin.empty() && CheckCollisionPointRec(m, getSearchClearBtnRec(L.origSearchRec))) {
+                    app->searchOrigin.clear();
+                    app->scrollOrigin = 0;
+                }
+                app->activeSearchField = SearchField::ORIGIN;
+                while (GetCharPressed() > 0) {}
+                return true;
+            }
+            if (CheckCollisionPointRec(m, L.destSearchRec)) {
+                if (!app->searchDest.empty() && CheckCollisionPointRec(m, getSearchClearBtnRec(L.destSearchRec))) {
+                    app->searchDest.clear();
+                    app->scrollDest = 0;
+                }
+                app->activeSearchField = SearchField::DEST;
+                while (GetCharPressed() > 0) {}
+                return true;
+            }
+            // Click vào khu vực khác trên panel -> bỏ focus ô tìm kiếm
+            app->activeSearchField = SearchField::NONE;
+        }
 
-        curY += ScaleI(24.0f); // Tiêu đề 1
-        float btnGap = ScaleF(8.0f);
-        float btnW = ((float)tw - btnGap * 2.0f) / 3.0f;
-        float btnH = ScaleF(38.0f);
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+        // Loại tàu
+        if (leftClicked) {
             TrainType types[] = {TrainType::MRT, TrainType::LRT, TrainType::LRT_TOURIST};
             for (int i = 0; i < 3; ++i) {
-                Rectangle r = {(float)tx + i * (btnW + btnGap), (float)curY, btnW, btnH};
-                if (CheckCollisionPointRec(m, r)) {
+                if (CheckCollisionPointRec(m, L.typeBtnRecs[i])) {
                     app->selectTrainType(types[i]);
                     return true;
                 }
             }
-        }
-        curY += (int)btnH + ScaleI(10.0f);
-
-        curY += ScaleI(18.0f); // Tiêu đề chọn số hiệu
-        int maxNum = (app->activeTrainType == TrainType::MRT) ? 4 : ((app->activeTrainType == TrainType::LRT) ? 11 : 4);
-        int pillsPerRow = (app->activeTrainType == TrainType::LRT) ? 6 : 4;
-        float pillGap = ScaleF(5.0f);
-        float pillH = ScaleF(28.0f);
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            for (int n = 1; n <= maxNum; ++n) {
-                int row = (n - 1) / pillsPerRow;
-                int col = (n - 1) % pillsPerRow;
-                int itemsInThisRow = (row == 0 && app->activeTrainType == TrainType::LRT) ? 6 : (app->activeTrainType == TrainType::LRT ? 5 : 4);
-                float pW = ((float)tw - pillGap * (float)(itemsInThisRow - 1)) / (float)itemsInThisRow;
-                float pX = (float)tx + col * (pW + pillGap);
-                float pY = (float)curY + row * (pillH + ScaleF(5.0f));
-                Rectangle pr = {pX, pY, pW, pillH};
-                if (CheckCollisionPointRec(m, pr)) {
+            // Số hiệu tàu
+            for (int n = 1; n <= L.maxNum; ++n) {
+                if (CheckCollisionPointRec(m, L.pillRecs[n - 1])) {
                     app->selectTrainNum(n);
                     return true;
                 }
             }
         }
-        curY += (app->activeTrainType == TrainType::LRT ? ScaleI(66.0f) : ScaleI(34.0f)) + ScaleI(8.0f);
-        curY += ScaleI(20.0f); // Separator + Tiêu đề 2
 
-        curY += ScaleI(20.0f); // Tiêu đề 2 text
-        curY += ScaleI(36.0f); // Banner ga đầu
+        // Danh sách ga đầu (đã lọc)
+        vector<int> filteredOrig = filterStationIndices(stations, app->searchOrigin);
+        int maxScrollOrig = max(0, (int)filteredOrig.size() - L.visibleRows);
 
-        int listH = ScaleI(115.0f);
-        Rectangle origBox = {(float)tx, (float)curY, (float)tw, (float)listH};
-
-        if (wheel != 0 && CheckCollisionPointRec(m, origBox)) {
-            app->scrollOrigin = clamp(app->scrollOrigin - (int)wheel, 0, max(0, (int)stations.size() - 4));
+        if (wheel != 0 && CheckCollisionPointRec(m, L.origListRec)) {
+            app->scrollOrigin = clamp(app->scrollOrigin - (int)wheel, 0, maxScrollOrig);
             return true;
         }
 
-        int rowH = ScaleI(28.0f);
-        int visibleRows = listH / rowH;
-        int scrollOrig = clamp(app->scrollOrigin, 0, max(0, (int)stations.size() - visibleRows));
-
-        Rectangle btnOrigUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-        Rectangle btnOrigDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(m, btnOrigUp)) {
-                app->scrollOrigin = max(0, app->scrollOrigin - 1);
+        int scrollOrig = clamp(app->scrollOrigin, 0, maxScrollOrig);
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, L.origBtnUp)) {
+                app->scrollOrigin = max(0, scrollOrig - 1);
                 return true;
             }
-            if (CheckCollisionPointRec(m, btnOrigDown)) {
-                app->scrollOrigin = min((int)stations.size() - visibleRows, app->scrollOrigin + 1);
+            if (CheckCollisionPointRec(m, L.origBtnDown)) {
+                app->scrollOrigin = min(maxScrollOrig, scrollOrig + 1);
                 return true;
             }
-            for (int i = 0; i < visibleRows && (scrollOrig + i) < (int)stations.size(); ++i) {
-                Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * rowH + 1), (float)tw - ScaleF(28.0f), (float)rowH - 2.0f};
+            float rowW = L.origListRec.width - ScaleF(28.0f);
+            for (int i = 0; i < L.visibleRows && (scrollOrig + i) < (int)filteredOrig.size(); ++i) {
+                Rectangle rRow = {L.origListRec.x + 2.0f, L.origListRec.y + i * L.rowH + 1.0f, rowW, (float)L.rowH - 2.0f};
                 if (CheckCollisionPointRec(m, rRow)) {
-                    app->setOriginIndex(scrollOrig + i);
+                    app->setOriginIndex(filteredOrig[scrollOrig + i]);
                     return true;
                 }
             }
         }
 
-        curY += listH + ScaleI(18.0f);
-        curY += ScaleI(20.0f); // Tiêu đề 3 text
-        curY += ScaleI(36.0f); // Banner ga cuối
+        // Danh sách ga cuối (đã lọc)
+        vector<int> filteredDest = filterStationIndices(stations, app->searchDest);
+        int maxScrollDest = max(0, (int)filteredDest.size() - L.visibleRows);
 
-        Rectangle destBox = {(float)tx, (float)curY, (float)tw, (float)listH};
-
-        if (wheel != 0 && CheckCollisionPointRec(m, destBox)) {
-            app->scrollDest = clamp(app->scrollDest - (int)wheel, 0, max(0, (int)stations.size() - 4));
+        if (wheel != 0 && CheckCollisionPointRec(m, L.destListRec)) {
+            app->scrollDest = clamp(app->scrollDest - (int)wheel, 0, maxScrollDest);
             return true;
         }
 
-        int scrollDest = clamp(app->scrollDest, 0, max(0, (int)stations.size() - visibleRows));
-        Rectangle btnDestUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-        Rectangle btnDestDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + listH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(listH / 2 - ScaleI(3.0f))};
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(m, btnDestUp)) {
-                app->scrollDest = max(0, app->scrollDest - 1);
+        int scrollDest = clamp(app->scrollDest, 0, maxScrollDest);
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, L.destBtnUp)) {
+                app->scrollDest = max(0, scrollDest - 1);
                 return true;
             }
-            if (CheckCollisionPointRec(m, btnDestDown)) {
-                app->scrollDest = min((int)stations.size() - visibleRows, app->scrollDest + 1);
+            if (CheckCollisionPointRec(m, L.destBtnDown)) {
+                app->scrollDest = min(maxScrollDest, scrollDest + 1);
                 return true;
             }
-            for (int i = 0; i < visibleRows && (scrollDest + i) < (int)stations.size(); ++i) {
-                Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * rowH + 1), (float)tw - ScaleF(28.0f), (float)rowH - 2.0f};
+            float rowW = L.destListRec.width - ScaleF(28.0f);
+            for (int i = 0; i < L.visibleRows && (scrollDest + i) < (int)filteredDest.size(); ++i) {
+                Rectangle rRow = {L.destListRec.x + 2.0f, L.destListRec.y + i * L.rowH + 1.0f, rowW, (float)L.rowH - 2.0f};
                 if (CheckCollisionPointRec(m, rRow)) {
-                    app->setDestIndex(scrollDest + i);
+                    app->setDestIndex(filteredDest[scrollDest + i]);
                     return true;
                 }
             }
         }
 
-        curY += listH + ScaleI(44.0f);
-        Rectangle btnSave = {(float)tx, (float)curY, (float)tw, ScaleF(40.0f)};
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(m, btnSave)) {
+        // Nút Save & Launch
+        if (leftClicked && CheckCollisionPointRec(m, L.btnSaveRec)) {
             app->saveCurrentTrainToFleet();
             return true;
         }
-
-        curY += ScaleI(48.0f);
-        Rectangle btnLaunch = {(float)tx, (float)curY, (float)tw, ScaleF(42.0f)};
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(m, btnLaunch)) {
+        if (leftClicked && CheckCollisionPointRec(m, L.btnLaunchRec)) {
             app->launchAllQueuedTrains();
             return true;
         }
@@ -547,40 +1039,43 @@ bool UIPanel::handleMouseInteraction(SimulationApp* app) {
     }
 
     // ── XỬ LÝ TRÊN BẢNG BÊN PHẢI ────────────────────────────────────────────
-    if (CheckCollisionPointRec(m, rightRec)) {
-        int tx = rightPx + ScaleI(14.0f);
-        int tw = pw - ScaleI(28.0f);
-        int curY = rightPy + ScaleI(46.0f);
+    if (CheckCollisionPointRec(m, R.panelRec)) {
+        // Kiểm tra click vào ô tìm kiếm ga tắc nghẽn trước
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, R.blkSearchRec)) {
+                if (!app->searchBlocked.empty() && CheckCollisionPointRec(m, getSearchClearBtnRec(R.blkSearchRec))) {
+                    app->searchBlocked.clear();
+                    app->scrollBlocked = 0;
+                }
+                app->activeSearchField = SearchField::BLOCKED;
+                while (GetCharPressed() > 0) {}
+                return true;
+            }
+            app->activeSearchField = SearchField::NONE;
+        }
 
-        curY += ScaleI(38.0f);
-        int blockListH = ScaleI(125.0f);
-        Rectangle blockBox = {(float)tx, (float)curY, (float)tw, (float)blockListH};
+        // Danh sách ga tắc nghẽn (đã lọc)
+        vector<int> filteredBlk = filterStationIndices(stations, app->searchBlocked);
+        int maxScrollBlk = max(0, (int)filteredBlk.size() - R.blkVisibleRows);
 
-        if (wheel != 0 && CheckCollisionPointRec(m, blockBox)) {
-            app->scrollBlocked = clamp(app->scrollBlocked - (int)wheel, 0, max(0, (int)stations.size() - 4));
+        if (wheel != 0 && CheckCollisionPointRec(m, R.blkListRec)) {
+            app->scrollBlocked = clamp(app->scrollBlocked - (int)wheel, 0, maxScrollBlk);
             return true;
         }
 
-        int bRowH = ScaleI(30.0f);
-        int bVisibleRows = blockListH / bRowH;
-        int scrollBlk = clamp(app->scrollBlocked, 0, max(0, (int)stations.size() - bVisibleRows));
-
-        Rectangle btnBlkUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
-        Rectangle btnBlkDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + blockListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(blockListH / 2 - ScaleI(3.0f))};
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(m, btnBlkUp)) {
-                app->scrollBlocked = max(0, app->scrollBlocked - 1);
+        int scrollBlk = clamp(app->scrollBlocked, 0, maxScrollBlk);
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, R.blkBtnUp)) {
+                app->scrollBlocked = max(0, scrollBlk - 1);
                 return true;
             }
-            if (CheckCollisionPointRec(m, btnBlkDown)) {
-                app->scrollBlocked = min((int)stations.size() - bVisibleRows, app->scrollBlocked + 1);
+            if (CheckCollisionPointRec(m, R.blkBtnDown)) {
+                app->scrollBlocked = min(maxScrollBlk, scrollBlk + 1);
                 return true;
             }
-            // Click bất kỳ đâu trên hàng để toggle trạng thái
-            for (int i = 0; i < bVisibleRows && (scrollBlk + i) < (int)stations.size(); ++i) {
-                int idx = scrollBlk + i;
-                Rectangle rRow = {(float)tx + 2.0f, (float)(curY + i * bRowH + 1), (float)tw - ScaleF(28.0f), (float)bRowH - 2.0f};
+            for (int i = 0; i < R.blkVisibleRows && (scrollBlk + i) < (int)filteredBlk.size(); ++i) {
+                int idx = filteredBlk[scrollBlk + i];
+                Rectangle rRow = {R.blkListRec.x + 2.0f, R.blkListRec.y + i * R.blkRowH + 1.0f, R.blkListRec.width - ScaleF(28.0f), (float)R.blkRowH - 2.0f};
                 if (CheckCollisionPointRec(m, rRow)) {
                     app->toggleBlockedStation(stations[idx].id);
                     return true;
@@ -588,35 +1083,39 @@ bool UIPanel::handleMouseInteraction(SimulationApp* app) {
             }
         }
 
-        curY += blockListH + ScaleI(20.0f);
-        curY += ScaleI(20.0f); // Tiêu đề tàu đã lưu
-        int fleetListH = ScaleI(125.0f);
-        Rectangle fleetBox = {(float)tx, (float)curY, (float)tw, (float)fleetListH};
+        // Nút xóa nhanh danh sách tàu đã lưu / đã về đích
+        if (leftClicked) {
+            if (!app->pendingFleet.empty() && CheckCollisionPointRec(m, R.fleetClearBtnRec)) {
+                app->clearSavedFleet();
+                return true;
+            }
+            if (!app->arrivedFleet.empty() && CheckCollisionPointRec(m, R.arrClearBtnRec)) {
+                app->clearArrivedFleet();
+                return true;
+            }
+        }
 
-        if (wheel != 0 && CheckCollisionPointRec(m, fleetBox)) {
-            app->scrollSaved = clamp(app->scrollSaved - (int)wheel, 0, max(0, (int)app->pendingFleet.size() - 4));
+        // Danh sách tàu đã lưu
+        int maxScrollSaved = max(0, (int)app->pendingFleet.size() - R.fleetVisibleRows);
+        if (wheel != 0 && CheckCollisionPointRec(m, R.fleetListRec)) {
+            app->scrollSaved = clamp(app->scrollSaved - (int)wheel, 0, maxScrollSaved);
             return true;
         }
 
-        int fRowH = ScaleI(30.0f);
-        int fVis = fleetListH / fRowH;
-        int scrollSaved = clamp(app->scrollSaved, 0, max(0, (int)app->pendingFleet.size() - fVis));
-
-        Rectangle btnSavedUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
-        Rectangle btnSavedDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + fleetListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(fleetListH / 2 - ScaleI(3.0f))};
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(m, btnSavedUp)) {
-                app->scrollSaved = max(0, app->scrollSaved - 1);
+        int scrollSaved = clamp(app->scrollSaved, 0, maxScrollSaved);
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, R.fleetBtnUp)) {
+                app->scrollSaved = max(0, scrollSaved - 1);
                 return true;
             }
-            if (CheckCollisionPointRec(m, btnSavedDown)) {
-                app->scrollSaved = max(0, min((int)app->pendingFleet.size() - fVis, app->scrollSaved + 1));
+            if (CheckCollisionPointRec(m, R.fleetBtnDown)) {
+                app->scrollSaved = min(maxScrollSaved, scrollSaved + 1);
                 return true;
             }
-            for (int i = 0; i < fVis && (scrollSaved + i) < (int)app->pendingFleet.size(); ++i) {
+            for (int i = 0; i < R.fleetVisibleRows && (scrollSaved + i) < (int)app->pendingFleet.size(); ++i) {
                 int idx = scrollSaved + i;
-                Rectangle btnDel = {(float)(tx + tw - ScaleI(44.0f)), (float)(curY + i * fRowH + ScaleI(4.0f)), ScaleF(22.0f), ScaleF(22.0f)};
+                float rowY = R.fleetListRec.y + i * R.fleetRowH;
+                Rectangle btnDel = {(float)(R.tx + R.tw - ScaleI(50.0f)), rowY + ScaleF(4.0f), ScaleF(22.0f), ScaleF(22.0f)};
                 if (CheckCollisionPointRec(m, btnDel)) {
                     app->removeSavedTrain(idx);
                     return true;
@@ -624,28 +1123,21 @@ bool UIPanel::handleMouseInteraction(SimulationApp* app) {
             }
         }
 
-        curY += fleetListH + ScaleI(20.0f);
-        curY += ScaleI(20.0f); // Tiêu đề tàu về đích
-        int arrListH = rightPh - (curY - rightPy) - ScaleI(14.0f);
-        Rectangle arrBox = {(float)tx, (float)curY, (float)tw, (float)arrListH};
-
-        if (wheel != 0 && CheckCollisionPointRec(m, arrBox)) {
-            app->scrollArrived = clamp(app->scrollArrived - (int)wheel, 0, max(0, (int)app->arrivedFleet.size() - 4));
+        // Danh sách tàu đã về đích
+        int maxScrollArr = max(0, (int)app->arrivedFleet.size() - R.arrVisibleRows);
+        if (wheel != 0 && CheckCollisionPointRec(m, R.arrListRec)) {
+            app->scrollArrived = clamp(app->scrollArrived - (int)wheel, 0, maxScrollArr);
             return true;
         }
 
-        int aRowH = ScaleI(32.0f);
-        int aVis = arrListH / aRowH;
-        Rectangle btnArrUp   = {(float)(tx + tw - ScaleI(24.0f)), (float)curY + ScaleF(2.0f), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
-        Rectangle btnArrDown = {(float)(tx + tw - ScaleI(24.0f)), (float)(curY + arrListH / 2 + ScaleI(1.0f)), ScaleF(22.0f), (float)(arrListH / 2 - ScaleI(3.0f))};
-
-        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(m, btnArrUp)) {
-                app->scrollArrived = max(0, app->scrollArrived - 1);
+        int scrollArr = clamp(app->scrollArrived, 0, maxScrollArr);
+        if (leftClicked) {
+            if (CheckCollisionPointRec(m, R.arrBtnUp)) {
+                app->scrollArrived = max(0, scrollArr - 1);
                 return true;
             }
-            if (CheckCollisionPointRec(m, btnArrDown)) {
-                app->scrollArrived = max(0, min((int)app->arrivedFleet.size() - aVis, app->scrollArrived + 1));
+            if (CheckCollisionPointRec(m, R.arrBtnDown)) {
+                app->scrollArrived = min(maxScrollArr, scrollArr + 1);
                 return true;
             }
         }

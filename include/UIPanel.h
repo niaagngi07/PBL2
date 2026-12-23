@@ -2,10 +2,6 @@
 #define UI_PANEL_H
 
 #include "raylib.h"
-#include <string>
-#include <vector>
-
-using namespace std;
 
 class SimulationApp;
 
@@ -25,6 +21,9 @@ public:
 
     // Xử lý sự kiện click chuột và cuộn chuột trên các panel UI
     static bool handleMouseInteraction(SimulationApp* app);
+
+    // Xử lý nhập liệu bàn phím cho thanh tìm kiếm ga (trả về true nếu đang nhập liệu)
+    static bool handleKeyboardInput(SimulationApp* app, float dt);
 };
 
 #endif // UI_PANEL_H

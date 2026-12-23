@@ -1,13 +1,9 @@
 #ifndef STATION_VIEW_H
 #define STATION_VIEW_H
 
-#include <string>
-#include <vector>
 #include "raylib.h"
 #include "Station.h"
 #include "Track.h"
-
-using namespace std;
 
 // Màu sắc phân loại tuyến dựa trên speedLimit của track kết nối
 // MRT (>=80): Đỏ | LRT (>=60): Vàng cam | LRT_DL (>=40): Xanh lá

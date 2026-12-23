@@ -59,7 +59,7 @@ const vector<StationData>& MapDatabase::getStations() {
 
         // ── LRT DL 1 (Vàng - Tuyến Du Lịch 1: Bờ Vịnh Nguyễn Tất Thành) ───────
         {"LRT_DL1_1", "LRT DL 1 - Vinh Da Nang Tay",        460.0f,  234.0f},
-        {"LRT_DL1_2", "LRT DL 1 - Vinh Da Nang Dong",       626.0f,  277.0f},
+        {"LRT_DL1_2", "LRT DL 1 - Vinh Da Nang Dong",       588.0f,  248.0f},
 
         // ── LRT DL 2 (Vàng - Tuyến Du Lịch 2: Bán Đảo & Cầu Sông Hàn) ─────────
         {"LRT_DL2_2", "LRT DL 2 - Cau Thuan Phuoc",         798.0f,  304.0f},

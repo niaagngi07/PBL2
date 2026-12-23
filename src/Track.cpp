@@ -1,20 +1,19 @@
 #include "Track.h"
 #include <limits>
 
-using namespace std;
-
 Track::Track(Station* src, Station* dest, double dist, double speed)
     : source(src), destination(dest), distance(dist), speedLimit(speed), isOccupied(false) {
-    if (speedLimit > 0) {
+    // Tính trước trọng số thời gian cơ sở; tránh chia cho 0 nếu cấu hình lỗi
+    if (speedLimit > 0.0) {
         weight = distance / speedLimit;
     } else {
-        weight = numeric_limits<double>::infinity();
+        weight = std::numeric_limits<double>::infinity();
     }
 }
 
 double Track::getWeight() const {
     if (isOccupied) {
-        return numeric_limits<double>::infinity();
+        return std::numeric_limits<double>::infinity();
     }
     return weight;
 }

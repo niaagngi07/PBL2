@@ -1,12 +1,8 @@
 #ifndef RENDER_UTILS_H
 #define RENDER_UTILS_H
 
-#include <string>
-#include <vector>
 #include <cmath>
 #include "raylib.h"
-
-using namespace std;
 
 // Bảng màu UI Cyberpunk / High-Tech GIS dùng chung cho toàn hệ thống
 static const Color UI_BG_DARK         = Color{ 10,  14,  24, 255};

@@ -1,10 +1,10 @@
 #include "Station.h"
+#include <utility>
 
-using namespace std;
-
-Station::Station(string id, string name)
-    : id(move(id)), name(move(name)), isBlocked(false) {}
+Station::Station(std::string id, std::string name)
+    : id(std::move(id)), name(std::move(name)), isBlocked(false) {}
 
 void Station::addTrack(Track* track) {
+    // Mỗi cạnh kề lưu con trỏ không sở hữu (Graph sở hữu vòng đời Track)
     adjTracks.push_back(track);
 }
